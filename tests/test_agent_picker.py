@@ -289,6 +289,23 @@ class PickerKeysTest(unittest.TestCase):
         self.press(picker, "k", "\x1b")
         self.assertEqual((picker.mode, picker.view.project), ("agents", "cafe"))
 
+    def test_remote_selection_footer_names_the_machine(self):
+        picker = self.two_machine_picker()
+        self.assertEqual(ap.machine_cell(picker.rows[0]), "@rogallyx")
+        self.assertIn("select rogallyx in the sidebar", ap.footer_text(picker, {}, {0, 1}))
+        self.press(picker, "m")
+        self.assertEqual(ap.machine_cell(picker.rows[0]), "winmini")
+        self.assertNotIn("rogallyx", ap.footer_text(picker, {}, {0, 1}))
+
+    def test_dividers_mark_every_machine_change(self):
+        picker = self.two_machine_picker(ap.View(sort="status"))
+        lines = ap.display_lines(picker.rows, True)
+        self.assertEqual(
+            [("divider:" + ap.machine_label(e)) if a is None else a.pane_id for e, a in lines],
+            ["divider:@rogallyx", "r-alc", "divider:winmini", "l-alc", "l-cafe"],
+        )
+        self.assertEqual([a.pane_id for _, a in ap.display_lines(picker.rows, False)], ["r-alc", "l-alc", "l-cafe"])
+
     def test_unavailable_saved_machine_is_dropped_with_message(self):
         picker = self.picker(ap.View(machine="m-9"))
         self.assertIsNone(picker.view.machine)

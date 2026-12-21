@@ -4,6 +4,10 @@ All notable changes to this project are documented here.
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-21
+
+- Mark the machine when saved machines are listed: a divider naming the machine wherever the list moves to another machine, and a machine column with `@<label>` in bold green for other machines and the local label dimmed. While a remote agent is selected, the footer says which machine Enter focuses it on and that the client still needs that machine selected in the sidebar.
+
 ## [0.2.0] - 2026-11-22
 
 - Remember the sort order and the state, machine, and project filters in `view.json` under the plugin state directory, and reopen the picker with them. The search text is not remembered.

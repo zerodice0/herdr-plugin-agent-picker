@@ -22,7 +22,7 @@ The plugin supports Herdr 0.9.5 or newer on Linux and macOS. It requires Python 
 Install a release from GitHub on every Herdr server you run the picker on (plugin actions run on the server of the machine the client has selected):
 
 ```sh
-herdr plugin install zerodice0/herdr-plugin-agent-picker --ref v0.2.0
+herdr plugin install zerodice0/herdr-plugin-agent-picker --ref v0.2.1
 ```
 
 For local development, link this checkout:
@@ -93,7 +93,7 @@ The `open-project` action opens the picker filtered to the project of the worksp
 
 ## Saved machines
 
-When `herdr machine list` has enabled machines, the picker also lists their agents and prefixes each location with the machine label. The local machine is the server that runs the picker, and the other machines are the ones in that server's `herdr machine list`, so the list can differ between servers. Each machine is polled in the background with `herdr --machine <id> api snapshot`; an unreachable machine shows its error in the footer and is retried every 15 seconds without blocking the rest of the list.
+When `herdr machine list` has enabled machines, the picker also lists their agents and marks the machine twice: a divider line naming the machine wherever the list moves to another machine, and a machine column after the state icon. Other machines show as `@<label>` in bold green; the local machine shows its label dimmed. Because the attention order groups by state first, the same machine can get more than one divider. While a remote agent is selected, the footer names the machine Enter acts on. The local machine is the server that runs the picker, and the other machines are the ones in that server's `herdr machine list`, so the list can differ between servers. Each machine is polled in the background with `herdr --machine <id> api snapshot`; an unreachable machine shows its error in the footer and is retried every 15 seconds without blocking the rest of the list.
 
 `state_change_seq` is a per-server counter, so agents on different machines are never compared by it. Within a state group the local agents come first, then each saved machine in `herdr machine list` order.
 

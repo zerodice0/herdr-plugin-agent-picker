@@ -679,7 +679,7 @@ class Picker:
 
 def init_colors() -> Dict[str, int]:
     colors = {"blocked": 0, "done": 0, "working": 0, "idle": curses.A_DIM, "dim": curses.A_DIM,
-              "accent": curses.A_BOLD, "recap": 0, "error": curses.A_BOLD}
+              "accent": curses.A_BOLD, "recap": 0, "error": curses.A_BOLD, "remote": curses.A_BOLD}
     if not curses.has_colors():
         return colors
     curses.start_color()
@@ -692,9 +692,11 @@ def init_colors() -> Dict[str, int]:
         ("blocked", curses.COLOR_RED), ("done", curses.COLOR_CYAN),
         ("working", curses.COLOR_YELLOW), ("accent", curses.COLOR_BLUE),
         ("recap", curses.COLOR_MAGENTA), ("error", curses.COLOR_RED),
+        ("remote", curses.COLOR_GREEN),
     ), start=1):
         curses.init_pair(number, color, background)
-        colors[name] = curses.color_pair(number) | (curses.A_BOLD if name in ("blocked", "accent", "error") else 0)
+        bold = name in ("blocked", "accent", "error", "remote")
+        colors[name] = curses.color_pair(number) | (curses.A_BOLD if bold else 0)
     return colors
 
 
@@ -747,21 +749,38 @@ def draw_agents(window, picker: Picker, colors: Dict[str, int], height: int, wid
 
     body_top, body_bottom = 2, height - 1
     visible = max(0, body_bottom - body_top)
-    picker.scroll = scroll_window(picker.scroll, picker.index(), visible, len(picker.rows))
+    lines = display_lines(picker.rows, picker.multi)
+    position = next((i for i, (_, agent) in enumerate(lines)
+                     if agent is not None and agent.key == picker.selected), 0)
+    picker.scroll = scroll_window(picker.scroll, position, visible, len(lines))
+    if picker.scroll == position and position > 0 and lines[position - 1][1] is None:
+        picker.scroll -= 1  # keep the machine divider above the selected row in view
 
+    machine_width = 0
+    if picker.multi and picker.rows:
+        machine_width = min(16, max(text_width(machine_cell(a)) for a in picker.rows))
     name_width = min(30, max([text_width(a.name) for a in picker.rows] + [8]))
-    place_width = min(34, max([text_width(place(a, picker.multi)) for a in picker.rows] + [8]))
-    for row, agent in enumerate(picker.rows[picker.scroll:picker.scroll + visible]):
+    place_width = min(30, max([text_width(place(a)) for a in picker.rows] + [8]))
+    for row, (endpoint, agent) in enumerate(lines[picker.scroll:picker.scroll + visible]):
         y = body_top + row
+        if agent is None:
+            label = " ── %s " % machine_label(endpoint)
+            put(window, y, 0, fit(label + "─" * max(0, width - text_width(label)), width),
+                colors["remote"] if endpoint.remote else colors["dim"])
+            continue
         selected = agent.key == picker.selected
         base = curses.A_REVERSE if selected else 0
         x = 0
         put(window, y, x, fit(" " + STATUS_ICONS.get(agent.status, "?") + " ", 3),
             base | colors.get(agent.status, 0))
         x += 3
+        if machine_width:
+            put(window, y, x, fit(machine_cell(agent), machine_width) + " ",
+                base | (colors["remote"] if agent.endpoint.remote else colors["dim"]))
+            x += machine_width + 1
         put(window, y, x, fit(agent.name, name_width) + " ", base | curses.A_BOLD)
         x += name_width + 1
-        put(window, y, x, fit(place(agent, picker.multi), place_width) + " ", base | colors["dim"])
+        put(window, y, x, fit(place(agent), place_width) + " ", base | colors["dim"])
         x += place_width + 1
         rest = width - x
         if rest > 0 and agent.recap:
@@ -801,9 +820,27 @@ def draw_projects(window, picker: Picker, colors: Dict[str, int], height: int, w
             put(window, y, x, fit(item.summary(), width - x), base | colors["dim"])
 
 
-def place(agent: Agent, multi: bool) -> str:
-    where = agent.workspace + (" · " + agent.tab if agent.tab else "")
-    return (agent.endpoint.label + ": " + where) if multi else where
+def machine_label(endpoint: Endpoint) -> str:
+    """Machine name as shown in rows and dividers; ``@`` marks another machine."""
+    return ("@" if endpoint.remote else "") + endpoint.label
+
+
+def machine_cell(agent: Agent) -> str:
+    return machine_label(agent.endpoint)
+
+
+def display_lines(agents: Sequence[Agent], multi: bool) -> List[Tuple[Endpoint, Optional[Agent]]]:
+    """Interleave agent rows with a divider (``(endpoint, None)``) wherever the machine changes."""
+    lines: List[Tuple[Endpoint, Optional[Agent]]] = []
+    for agent in agents:
+        if multi and (not lines or lines[-1][0] != agent.endpoint):
+            lines.append((agent.endpoint, None))
+        lines.append((agent.endpoint, agent))
+    return lines
+
+
+def place(agent: Agent) -> str:
+    return agent.workspace + (" · " + agent.tab if agent.tab else "")
 
 
 def footer_text(picker: Picker, errors: Dict[int, str], loaded: set) -> str:
@@ -819,6 +856,10 @@ def footer_text(picker: Picker, errors: Dict[int, str], loaded: set) -> str:
         return " j/k move  g/G first/last  Enter select  Esc back"
     if picker.searching:
         return " type to search  Esc clear  Enter focus  ↑↓ move"
+    selected = picker.rows[picker.index()] if picker.selected else None
+    if selected is not None and selected.endpoint.remote:
+        return " Enter focuses it on %s; select %s in the sidebar to see it  Esc close" % (
+            selected.endpoint.label, selected.endpoint.label)
     return " j/k move  Enter focus  r refresh  Esc close"
 
 
