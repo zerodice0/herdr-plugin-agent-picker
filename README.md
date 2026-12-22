@@ -22,7 +22,7 @@ The plugin supports Herdr 0.9.5 or newer on Linux and macOS. It requires Python 
 Install a release from GitHub on every Herdr server you run the picker on (plugin actions run on the server of the machine the client has selected):
 
 ```sh
-herdr plugin install zerodice0/herdr-plugin-agent-picker --ref v0.2.1
+herdr plugin install zerodice0/herdr-plugin-agent-picker --ref v0.3.0
 ```
 
 For local development, link this checkout:

@@ -4,6 +4,8 @@ All notable changes to this project are documented here.
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-22
+
 - Open with the last known list of every machine, dimmed until each machine has answered, instead of showing `loading…`. Enter does nothing on a dimmed row.
 - Keep one picker process ready per Herdr server through a startup hook, so the live list follows within milliseconds. After an install or update, restart the Herdr server or run the new `Keep agent picker ready` action once.
 - Show local state changes almost at once while the popup is in use.
