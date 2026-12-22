@@ -676,6 +676,13 @@ class _Relay:
             self._close()
 
 
+# Login shells reached over SSH often lack the directories Herdr is installed in.
+ATTACH_SOURCE = (
+    'PATH="$PATH:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/home/linuxbrew/.linuxbrew/bin"; '
+    'exec herdr ${2:+--session "$2"} agent attach "$1" --takeover'
+)
+
+
 class Collector:
     """Collect snapshots independently and notify the UI of visible changes."""
 
@@ -1144,7 +1151,7 @@ class Collector:
             next_fetch = time.monotonic() + delay
 
     def focus(self, agent: Agent) -> Optional[str]:
-        """Focus the pane, then tell the user where to see a remote agent."""
+        """Focus the pane on its own server."""
         endpoint = agent.endpoint
         relay = self.relays.get(endpoint.index)
         response = relay.request("agent.focus", {"target": agent.pane_id}) if relay is not None else None
@@ -1159,17 +1166,34 @@ class Collector:
                 )
             except (OSError, RuntimeError) as error:
                 return "focus timed out" if str(error) == "timed out" else str(error)
-        if endpoint.remote:
-            try:
-                self._cli(
-                    [herdr_bin(), "notification", "show", "%s: %s" % (endpoint.label, agent.name),
-                     "--body", "Focused on %s. Select %s in the sidebar to view it."
-                     % (endpoint.label, endpoint.label), "--sound", "none"],
-                    LOCAL_TIMEOUT_SECONDS,
-                )
-            except (OSError, RuntimeError):
-                pass  # the focus itself succeeded; the toast is only a hint
         return None
+
+
+def attach_argv(pane_id: str, session: str, target: str) -> List[str]:
+    """Open a remote agent's terminal in this one; Herdr cannot switch the client to its machine."""
+    import shlex
+
+    return [
+        "ssh", "-t", "-e", "none", "-oBatchMode=yes", "-oConnectTimeout=10",
+        "-oStrictHostKeyChecking=yes", "-oClearAllForwardings=yes", "-oForwardAgent=no",
+        "-oForwardX11=no", "-oServerAliveInterval=5", "-oServerAliveCountMax=2",
+        "-oLogLevel=ERROR", "--", target,
+        "sh", "-c", shlex.quote(ATTACH_SOURCE), "sh", shlex.quote(pane_id), shlex.quote(session),
+    ]
+
+
+def attach(pane_id: str, session: str, target: str) -> int:
+    import subprocess
+
+    try:
+        print("\x1b[2J\x1b[H Connecting to %s…  Ctrl+B Q closes the agent view" % target, flush=True)
+        code = subprocess.call(attach_argv(pane_id, session, target))
+        if code:
+            input("\r\n The agent view on %s ended (exit %d). Select that machine in the sidebar\r\n"
+                  " to see its agents. Press Enter to close." % (target, code))
+        return code
+    except (EOFError, KeyboardInterrupt):
+        return 1
 
 
 def start_machine_list() -> Optional["subprocess.Popen"]:
@@ -1736,8 +1760,7 @@ def footer_text(picker: Picker, errors: Dict[int, str], loaded: set) -> str:
         return " type to search  Esc clear  Enter focus  ↑↓ move"
     selected = picker.rows[picker.position] if picker.rows else None
     if selected is not None and selected.endpoint.remote:
-        return " Enter focuses it on %s; select %s in the sidebar to see it  Esc close" % (
-            selected.endpoint.label, selected.endpoint.label)
+        return " Enter opens it here from %s, Ctrl+B Q closes it  Esc close" % selected.endpoint.label
     return " j/k move  Enter focus  r refresh  Esc close"
 
 
@@ -1812,6 +1835,7 @@ class Source:
     size: Optional[Tuple[int, int]] = None
     view: Optional[View] = None
     focused_project: Optional[str] = None
+    attach: Optional[Tuple[str, str, str]] = None  # pane, session, SSH target
 
 
 class Wakeup:
@@ -1885,6 +1909,7 @@ def serve(window, current: bool, wakeup: Wakeup, process: Optional["subprocess.P
     source.view = view = load_view(state_dir)
     source.size = None
     source.focused_project = None
+    source.attach = None
     if current:
         view.machine = view.project = None
     picker = Picker(None, view, usage=load_usage(state_dir))
@@ -1995,6 +2020,8 @@ def serve(window, current: bool, wakeup: Wakeup, process: Optional["subprocess.P
                 focused, finished = picker.finish_focus()
                 if focused is not None:
                     source.focused_project = focused.project
+                    if focused.endpoint.remote:
+                        source.attach = (focused.pane_id, focused.endpoint.session, focused.endpoint.target)
                     return 0
                 dirty = dirty or finished
 
@@ -2041,8 +2068,7 @@ def finish(source: Source, size: Optional[Tuple[int, int]], current: bool) -> No
             store_frame(source.collector, size)
 
 
-def run(current: bool, wakeup: Wakeup, process: Optional["subprocess.Popen"]) -> int:
-    source = Source()
+def run(current: bool, wakeup: Wakeup, process: Optional["subprocess.Popen"], source: Source) -> int:
     try:
         return curses.wrapper(serve, current, wakeup, process, source)
     finally:
@@ -2055,6 +2081,8 @@ def run(current: bool, wakeup: Wakeup, process: Optional["subprocess.Popen"]) ->
 
 def main(argv: Sequence[str]) -> int:
     args = list(argv)
+    if len(args) == 4 and args[0] == "attach":
+        return attach(*args[1:])
     if args not in (["tui"], ["tui", "--project", "current"]):
         print("usage: agent_picker.py tui [--project current]", file=sys.stderr)
         return 2
@@ -2064,11 +2092,12 @@ def main(argv: Sequence[str]) -> int:
     handlers = {sig: signal.signal(sig, wakeup.on_signal)
                 for sig in (signal.SIGWINCH, signal.SIGHUP, signal.SIGTERM, signal.SIGINT)}
     process = None
+    source = Source()
     try:
         process = start_machine_list()
         import locale
         locale.setlocale(locale.LC_ALL, "")
-        return run(len(args) == 3, wakeup, process)
+        code = run(len(args) == 3, wakeup, process, source)
     except curses.error:
         if not wakeup.stopping and not terminal_lost():
             raise
@@ -2081,6 +2110,7 @@ def main(argv: Sequence[str]) -> int:
         for sig, handler in handlers.items():
             signal.signal(sig, handler)
         wakeup.close()
+    return attach(*source.attach) if source.attach is not None else code
 
 
 if __name__ == "__main__":

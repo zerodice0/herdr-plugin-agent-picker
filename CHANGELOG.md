@@ -4,6 +4,8 @@ All notable changes to this project are documented here.
 
 ## [Unreleased]
 
+- Open an agent on another machine inside the popup when Enter is pressed, instead of only focusing it there and asking you to select the machine in the sidebar. `Ctrl+B` `Q` closes it.
+
 ## [0.3.0] - 2026-12-22
 
 - Open with the last known list of every machine, dimmed until each machine has answered, instead of showing `loading…`. Enter does nothing on a dimmed row.

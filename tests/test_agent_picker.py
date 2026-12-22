@@ -1,5 +1,6 @@
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import threading
@@ -418,7 +419,7 @@ class PickerKeysTest(unittest.TestCase):
     def test_remote_selection_footer_names_the_machine(self):
         picker = self.two_machine_picker()
         self.assertEqual(ap.machine_cell(picker.rows[0]), "@rogallyx")
-        self.assertIn("select rogallyx in the sidebar", ap.footer_text(picker, {}, {0, 1}))
+        self.assertIn("opens it here from rogallyx", ap.footer_text(picker, {}, {0, 1}))
         self.press(picker, "m")
         self.assertEqual(ap.machine_cell(picker.rows[0]), "winmini")
         self.assertNotIn("rogallyx", ap.footer_text(picker, {}, {0, 1}))
@@ -720,6 +721,22 @@ class ServeTest(unittest.TestCase):
         self.assertEqual(new.agents[0].endpoint, next_endpoint)
         self.assertIs(source.collector, new)
         self.assertEqual(source.size, (8, 40))
+
+
+class AttachTest(unittest.TestCase):
+    def test_remote_shell_runs_herdr_with_the_chosen_pane_and_session(self):
+        with tempfile.TemporaryDirectory() as directory:
+            herdr = Path(directory, "herdr")
+            herdr.write_text("#!/bin/sh\nprintf '<%s>' \"$@\"\n")
+            herdr.chmod(0o700)
+            for session, prefix in (("", ""), ("my work", "<--session><my work>")):
+                argv = ap.attach_argv("w1:p2", session, "me@far")
+                remote = argv[argv.index("--") + 1:]
+                self.assertEqual(remote[0], "me@far")
+                output = subprocess.run(["/bin/sh", "-c", " ".join(remote[1:])], text=True,
+                                        env={"PATH": directory + ":/usr/bin:/bin", "HOME": directory},
+                                        stdout=subprocess.PIPE, check=True).stdout
+                self.assertEqual(output, prefix + "<agent><attach><w1:p2><--takeover>")
 
 
 class FitTest(unittest.TestCase):

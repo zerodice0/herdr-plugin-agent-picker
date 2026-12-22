@@ -342,7 +342,7 @@ class CollectorTest(unittest.TestCase):
             self.assertEqual(collector.snapshot()[1][0].name, "agent")
             self.assertEqual(len(log.read_text().splitlines()), 2)
 
-    def test_relay_focus_returns_herdr_error_and_only_success_shows_toast(self):
+    def test_relay_focus_returns_herdr_error_or_success(self):
         server = self.server()
         os.environ["FAKE_REMOTE_SOCKET"] = server.server_address
         collector = self.collector(REMOTE)
@@ -354,12 +354,9 @@ class CollectorTest(unittest.TestCase):
         self.assertEqual(collector.focus(agent), server.focus_error)
         request = self.take(server.calls)
         self.assertEqual((request["method"], request["params"]), ("agent.focus", {"target": "w1:p1"}))
-        log = Path(os.environ["CLI_LOG"])
-        self.assertFalse(log.exists())
         server.focus_error = None
         self.assertIsNone(collector.focus(agent))
         self.assertEqual(self.take(server.calls)["method"], "agent.focus")
-        self.assertEqual(json.loads(log.read_text())[:3], ["notification", "show", "remote: agent"])
 
     def test_inflight_relay_poll_and_focus_get_their_own_responses(self):
         server = self.server()

@@ -32,7 +32,7 @@ def run_dir():
                         os.environ["HERDR_SOCKET_PATH"].replace("/", "_"))
 
 class Source:
-    collector = error = size = None
+    collector = error = size = attach = None
 
 class Collector:
     def __init__(self, endpoints): self.reader, self.writer = os.pipe()
@@ -85,6 +85,9 @@ def serve(window, current, wakeup, process, source):
                 return 0
             if b"!" in data:
                 raise RuntimeError("popup failed")
+            if b"r" in data:
+                source.attach = ("w1:p2", "", "me@far")
+                return 0
             if not data or b"q" in data:
                 return 0
     return 0
@@ -273,6 +276,14 @@ printf '\\n'
             os.mkfifo(slot / name, 0o600)
         self.assert_direct(self.open())
         self.assert_direct(self.open())
+
+    def test_remote_choice_attaches_from_the_popup_shell(self):
+        standby, _, slot = self.running()
+        popup = self.open()
+        popup.read(b"PICK")
+        os.write(popup.master, b"r")
+        self.assertIn(b"DIRECT <-m> <agent_picker> <attach> <w1:p2> <> <me@far>\n", popup.read())
+        self.wait_ready(standby.pid, slot)
 
     def test_two_racing_shells_use_distinct_execution_paths(self):
         standby, _, generation = self.running()

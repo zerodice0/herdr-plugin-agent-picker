@@ -421,7 +421,8 @@ class Standby:
                                 process = start_machine_list()
                                 served = self.popup(fd, null, window, source, server, current, process)
                         if served:
-                            os.write(reply, b"done\n")
+                            result = "\t".join(("attach",) + source.attach) if source.attach else "done"
+                            os.write(reply, os.fsencode(result + "\n"))
                 finally:
                     if process is not None and process.poll() is None:
                         with suppress(ProcessLookupError):

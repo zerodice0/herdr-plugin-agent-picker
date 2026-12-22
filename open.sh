@@ -27,7 +27,7 @@ read_reply() {
     # before reading makes a dead standby (even with a reused PID) give EOF.
     exec 3>&-
     printf '%s %s %s\n' "$terminal" "$TERM" "$current" 5<>"$request" >&5 &&
-        IFS= read -r result <&4 && [ "$result" = done ]
+        IFS= read -r result <&4 && [ -n "$result" ]
 }
 
 handoff() {
@@ -69,7 +69,12 @@ if [ -n "${HERDR_PLUGIN_STATE_DIR:-}" ] && [ -n "${HERDR_SOCKET_PATH:-}" ]; then
         print_frame 2>/dev/null <"$dir/frame"
     fi
     if try_standby "$@"; then
-        exit 0
+        [ "$result" != done ] || exit 0
+        # The picker chose an agent on another machine: pane, session, SSH target.
+        tab=$(printf '\t')
+        rest=${result#*"$tab"} pane=${rest%%"$tab"*}
+        rest=${rest#*"$tab"}
+        exec python3 -m agent_picker attach "$pane" "${rest%%"$tab"*}" "${rest#*"$tab"}"
     fi
 fi
 exec python3 -m agent_picker tui "$@"
