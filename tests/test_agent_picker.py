@@ -1,5 +1,6 @@
 import json
 import os
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -724,19 +725,53 @@ class ServeTest(unittest.TestCase):
 
 
 class AttachTest(unittest.TestCase):
-    def test_remote_shell_runs_herdr_with_the_chosen_pane_and_session(self):
-        with tempfile.TemporaryDirectory() as directory:
-            herdr = Path(directory, "herdr")
-            herdr.write_text("#!/bin/sh\nprintf '<%s>' \"$@\"\n")
-            herdr.chmod(0o700)
-            for session, prefix in (("", ""), ("my work", "<--session><my work>")):
-                argv = ap.attach_argv("w1:p2", session, "me@far")
-                remote = argv[argv.index("--") + 1:]
-                self.assertEqual(remote[0], "me@far")
-                output = subprocess.run(["/bin/sh", "-c", " ".join(remote[1:])], text=True,
-                                        env={"PATH": directory + ":/usr/bin:/bin", "HOME": directory},
-                                        stdout=subprocess.PIPE, check=True).stdout
-                self.assertEqual(output, prefix + "<agent><attach><w1:p2><--takeover>")
+    def test_local_and_remote_shells_preserve_the_chosen_target_pane_and_session(self):
+        with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[1]) as directory:
+            for name in ("ssh", "herdr"):
+                program = Path(directory, name)
+                program.write_text("#!/bin/sh\nprintf '%s\\000' \"$@\"\n")
+                program.chmod(0o700)
+            env = {"PATH": directory + ":/usr/bin:/bin", "HOME": directory}
+            pane, target = "w1:pane's id", "me@far's host"
+            for session, control in (("", ""), ("my work's session", "/path to/control's socket")):
+                with self.subTest(session=session, control=control):
+                    argv = ap.attach_argv(pane, session, target, control)
+                    output = subprocess.run(
+                        ["/bin/sh", "-c", 'eval "$1"', "sh", shlex.join(argv)],
+                        env=env, stdout=subprocess.PIPE, check=True).stdout
+                    self.assertEqual(output, b"\0".join(os.fsencode(arg) for arg in argv[1:]) + b"\0")
+                    received = os.fsdecode(output).split("\0")[:-1]
+                    options = received[:received.index("--")]
+                    self.assertIn("-oControlMaster=no", options)
+                    if control:
+                        self.assertEqual(options[options.index("-S") + 1], control)
+                    else:
+                        self.assertNotIn("-S", options)
+                    remote = received[len(options) + 1:]
+                    self.assertEqual(remote[0], target)
+                    self.assertEqual(remote[-1], shlex.quote(session))
+                    output = subprocess.run(
+                        ["/bin/sh", "-c", " ".join(remote[1:])],
+                        env=env, stdout=subprocess.PIPE, check=True).stdout
+                    expected = ["--session", session] if session else []
+                    expected.extend(("agent", "attach", pane, "--takeover"))
+                    self.assertEqual(os.fsdecode(output).split("\0"), expected + [""])
+
+    def test_direct_choice_execs_the_shared_view(self):
+        target = "me@far's host"
+        command = shlex.join(ap.attach_argv("w1:p2", "", target))
+
+        def run(current, wakeup, process, source):
+            source.attach = (target, command)
+            return 0
+
+        with patch.object(ap, "start_machine_list", return_value=None), \
+             patch.object(ap, "run", side_effect=run), \
+             patch.object(ap.os, "execv", side_effect=SystemExit(0)) as execv:
+            with self.assertRaises(SystemExit):
+                ap.main(["tui"])
+        execv.assert_called_once_with("/bin/sh", ["/bin/sh", str(Path(ap.__file__).with_name("open.sh")),
+                                                "--attach", target, command])
 
 
 class FitTest(unittest.TestCase):

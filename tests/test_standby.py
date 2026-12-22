@@ -4,6 +4,7 @@ import json
 import os
 import pty
 import select
+import shlex
 import shutil
 import signal
 import socket
@@ -20,6 +21,8 @@ ROOT = Path(__file__).resolve().parents[1]
 TIMEOUT = 4
 DIRECT = b"DIRECT <-m> <agent_picker> <tui>"
 FRAME = b"\x1b[2J\x1b[1;1H  cached \\ rows\r\x1b[0m"
+ATTACH_TARGET = "me@far's host"
+ATTACH_COMMAND = shlex.join(["ssh", "pane id", "work's session"])
 FAKE_PICKER = '''\
 import curses
 import os
@@ -86,12 +89,12 @@ def serve(window, current, wakeup, process, source):
             if b"!" in data:
                 raise RuntimeError("popup failed")
             if b"r" in data:
-                source.attach = ("w1:p2", "", "me@far")
+                source.attach = __ATTACH__
                 return 0
             if not data or b"q" in data:
                 return 0
     return 0
-'''
+'''.replace("__ATTACH__", repr((ATTACH_TARGET, ATTACH_COMMAND)))
 
 
 class Popup:
@@ -278,12 +281,42 @@ printf '\\n'
         self.assert_direct(self.open())
 
     def test_remote_choice_attaches_from_the_popup_shell(self):
+        ssh = self.root / "bin" / "ssh"
+        ssh.write_text('''#!/bin/sh
+for fd in 3 4 5 6; do
+    if ( : <&"$fd" ) 2>/dev/null; then printf 'LEAKED FD %s\\n' "$fd"; fi
+done
+[ -t 0 ] || exit 99
+printf 'SSH'
+for arg; do printf ' <%s>' "$arg"; done
+printf '\\n'
+IFS= read -r line && [ "$line" = 'from the popup' ] || exit 98
+exit 17
+''', encoding="utf-8")
+        ssh.chmod(0o700)
         standby, _, slot = self.running()
-        popup = self.open()
-        popup.read(b"PICK")
-        os.write(popup.master, b"r")
-        self.assertIn(b"DIRECT <-m> <agent_picker> <attach> <w1:p2> <> <me@far>\n", popup.read())
-        self.wait_ready(standby.pid, slot)
+        connecting = (f"\x1b[2J\x1b[H Connecting to {ATTACH_TARGET}…"
+                      "  Ctrl+B Q closes the agent view\n").encode()
+        failure = (f"\n The agent view on {ATTACH_TARGET} ended (exit 17). Select that machine in the sidebar\n"
+                   " to see its agents. Press Enter to close.").encode()
+        for args in ((), ("--attach", ATTACH_TARGET, ATTACH_COMMAND)):
+            with self.subTest(direct=bool(args)):
+                popup = self.open(*args)
+                if not args:
+                    popup.read(b"PICK")
+                    os.write(popup.master, b"r")
+                popup.read(b"SSH <pane id> <work's session>\n")
+                os.write(popup.master, b"from the popup\n")
+                output = popup.read(failure)
+                self.assertIn(connecting, output)
+                self.assertNotIn(b"DIRECT", output)
+                self.assertNotIn(b"LEAKED FD", output)
+                self.assertIsNone(popup.process.poll())
+                os.write(popup.master, b"\n")
+                popup.read()
+                self.assertEqual(popup.process.returncode, 17)
+                if not args:
+                    self.wait_ready(standby.pid, slot)
 
     def test_two_racing_shells_use_distinct_execution_paths(self):
         standby, _, generation = self.running()

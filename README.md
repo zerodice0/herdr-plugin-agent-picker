@@ -13,7 +13,7 @@ Goto lists rows in the fixed workspace → tab → pane tree. This picker sorts 
 
 Within each group the agent whose state changed earliest comes first, using Herdr's `state_change_seq`. Press `s` to switch to the recent order, where the latest state change comes first.
 
-Each row shows the state icon, the agent name (Herdr's `display_agent`, including labels such as HAM roles), the workspace and tab, the HAM recap token when present, and the terminal title. Local state changes show up almost at once for 30 seconds after the popup opens or a key is pressed, and within about a tenth of a second after that. Everything else refreshes every second while the popup is open.
+Each row shows the state icon, the agent name (Herdr's `display_agent`, including labels such as HAM roles), the workspace and tab, the HAM recap token when present, and the terminal title. Local state changes show up almost at once for 30 seconds after the popup opens or a key is pressed, and within about a tenth of a second after that. State changes on saved machines arrive as events within a fraction of a second. Everything else refreshes every second while the popup is open.
 
 The plugin supports Herdr 0.9.5 or newer on Linux and macOS. It requires Python 3.9 or newer and uses only the standard library (`curses`).
 
@@ -103,7 +103,7 @@ The `open-project` action opens the picker filtered to the project of the worksp
 
 ## Saved machines
 
-When `herdr machine list` has enabled machines, the picker also lists their agents and marks the machine twice: a divider line naming the machine wherever the list moves to another machine, and a machine column after the state icon. Other machines show as `@<label>` in bold green; the local machine shows its label dimmed. Because the attention order groups by state first, the same machine can get more than one divider. While a remote agent is selected, the footer names the machine Enter acts on. The local machine is the server that runs the picker, and the other machines are the ones in that server's `herdr machine list`, so the list can differ between servers. Each machine in the default Herdr session is read every second over one SSH connection that the ready process keeps between popups; it runs a small `python3` helper on that machine, which talks to Herdr's socket and installs nothing. Without `python3`, with another session, or when that connection fails, the picker uses `herdr --machine <id> api snapshot` every 5 seconds instead; an unreachable machine shows its error in the footer and is retried every 15 seconds without blocking the rest of the list.
+When `herdr machine list` has enabled machines, the picker also lists their agents and marks the machine twice: a divider line naming the machine wherever the list moves to another machine, and a machine column after the state icon. Other machines show as `@<label>` in bold green; the local machine shows its label dimmed. Because the attention order groups by state first, the same machine can get more than one divider. While a remote agent is selected, the footer names the machine Enter acts on. The local machine is the server that runs the picker, and the other machines are the ones in that server's `herdr machine list`, so the list can differ between servers. Each machine in the default Herdr session is read over one SSH connection that the ready process keeps between popups; it runs a small `python3` helper on that machine, which talks to Herdr's socket, answers as soon as Herdr reports a change and at least every second, and installs nothing. Without `python3`, with another session, or when that connection fails, the picker uses `herdr --machine <id> api snapshot` every 5 seconds instead; an unreachable machine shows its error in the footer and is retried every 15 seconds without blocking the rest of the list.
 
 `state_change_seq` is a per-server counter, so agents on different machines are never compared by it. Within a state group the local agents come first, then each saved machine in `herdr machine list` order.
 
@@ -111,6 +111,7 @@ Enter on a remote agent moves that server's focus to the pane, then opens the ag
 
 - The client keeps its selected machine: Herdr 0.9.5 has no API for switching it. Because the remote focus has moved too, selecting the machine in the sidebar shows the same agent full size.
 - While the view is open, the agent's terminal is resized to the popup, and it goes back when the view closes. If another direct attach holds the terminal, this one takes it over.
+- The view reuses the SSH connection the list is read over, so it opens without a new login. The connection's control socket lives in a private directory under `$XDG_RUNTIME_DIR` or the temporary directory; if your SSH config sets a `ControlPath` for the machine, that one is used instead. Without a usable connection the view logs in by itself.
 - If the connection fails or the agent exits, the popup shows the reason and waits for `Enter`.
 - The footer shows that it is focusing; `Esc` closes the picker without waiting, but the remote focus may already have happened.
 

@@ -1,11 +1,12 @@
 #!/bin/sh
 
 socket_dir() {
-    old_ifs=$IFS
+    old_flags=$- old_ifs=$IFS
     IFS=/
     set -f
     set -- ${HERDR_SOCKET_PATH}x
     IFS=$old_ifs
+    case $old_flags in *f*) ;; *) set +f ;; esac
     name=$1
     shift
     for part; do name=${name}_$part; done
@@ -54,14 +55,31 @@ try_standby() {
     else
         terminal=$(tty 2>/dev/null) || return 1
     fi
-    umask 077
-    set -C
-    if ! printf '%s\n' "$$" 2>/dev/null >"$mailbox/claim"; then
+    if ! (umask 077; set -C; printf '%s\n' "$$" 2>/dev/null >"$mailbox/claim"); then
         printf 'retry\n' 2>/dev/null 5<>"$request" >&5
         return 1
     fi
     handoff 2>/dev/null 3<>"$reply" 6<&0
 }
+
+attach_view() {
+    printf '\033[2J\033[H Connecting to %s…  Ctrl+B Q closes the agent view\n' "$1"
+    # Keep the popup on stdin and do not pass any mailbox descriptors to ssh.
+    exec 3>&- 4>&- 5>&- 6>&-
+    # Our picker sends a shlex.join-quoted command through its 0700 mailbox (or exec argv).
+    if eval "$2"; then
+        exit 0
+    else
+        status=$?
+    fi
+    printf '\n The agent view on %s ended (exit %d). Select that machine in the sidebar\n to see its agents. Press Enter to close.' "$1" "$status"
+    IFS= read -r line || :
+    exit "$status"
+}
+
+if [ "$#" -eq 3 ] && [ "$1" = --attach ]; then
+    attach_view "$2" "$3"
+fi
 
 if [ -n "${HERDR_PLUGIN_STATE_DIR:-}" ] && [ -n "${HERDR_SOCKET_PATH:-}" ]; then
     socket_dir
@@ -70,11 +88,13 @@ if [ -n "${HERDR_PLUGIN_STATE_DIR:-}" ] && [ -n "${HERDR_SOCKET_PATH:-}" ]; then
     fi
     if try_standby "$@"; then
         [ "$result" != done ] || exit 0
-        # The picker chose an agent on another machine: pane, session, SSH target.
         tab=$(printf '\t')
-        rest=${result#*"$tab"} pane=${rest%%"$tab"*}
-        rest=${rest#*"$tab"}
-        exec python3 -m agent_picker attach "$pane" "${rest%%"$tab"*}" "${rest#*"$tab"}"
+        case $result in
+            "attach$tab"*"$tab"*)
+                rest=${result#*"$tab"}
+                attach_view "${rest%%"$tab"*}" "${rest#*"$tab"}"
+                ;;
+        esac
     fi
 fi
 exec python3 -m agent_picker tui "$@"

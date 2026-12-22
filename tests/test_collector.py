@@ -47,9 +47,18 @@ class Handler(socketserver.StreamRequestHandler):
                 server.subscriptions.put(None)
                 return
             response["result"] = {"type": "subscription_started"}
-            self.reply(response)
-            server.subscriptions.put((request["params"]["subscriptions"], self.request))
-            self.rfile.read()
+            subscription = (request["params"]["subscriptions"], self.request)
+            if server.subscription_gate is None:
+                self.reply(response)
+                server.subscriptions.put(subscription)
+            else:
+                server.subscriptions.put(subscription)
+                server.subscription_gate.wait()
+                self.reply(response)
+            try:
+                self.rfile.read()
+            except ConnectionResetError:
+                pass  # the relay may close with an event unread
             return
         gate = server.snapshot_gate
         if method == "session.snapshot":
@@ -89,6 +98,7 @@ class FakeServer(socketserver.ThreadingUnixStreamServer):
         self.snapshots = 0
         self.list_error = None
         self.subscription_error = False
+        self.subscription_gate = None
         super().__init__(path, Handler)
 
 
@@ -129,12 +139,31 @@ else:
 """
 
 SSH = """
-import os, shlex, sys
+import json, os, shlex, sys
+args = sys.argv[1:]
+if args[0] == '-G':
+    assert args == ['-G', '--', 'saved-host']
+    with open(os.environ['SSH_CONFIG_LOG'], 'a') as log:
+        log.write('saved-host\\n')
+    if 'FAKE_SSH_CONFIG_FAIL' in os.environ:
+        sys.exit('could not read config')
+    if 'FAKE_SSH_CONTROL_PATH' in os.environ:
+        print('controlpath', os.environ['FAKE_SSH_CONTROL_PATH'])
+    print('controlpersist', os.environ.get('FAKE_SSH_CONTROL_PERSIST', 'no'))
+    sys.exit()
 expected = ['-T', '-oBatchMode=yes', '-oConnectTimeout=10', '-oStrictHostKeyChecking=yes',
             '-oClearAllForwardings=yes', '-oForwardAgent=no', '-oForwardX11=no',
-            '-oServerAliveInterval=15', '-oServerAliveCountMax=2',
-            '--', 'saved-host', 'python3', '-c']
-assert sys.argv[1:-1] == expected
+            '-oServerAliveInterval=5', '-oServerAliveCountMax=3']
+assert args[:len(expected)] == expected
+suffix = args.index('--')
+assert args[suffix:-1] == ['--', 'saved-host', 'python3', '-c']
+options = args[len(expected):suffix]
+assert options in ([], ['-oControlPersist=1']) or (
+    len(options) == 3 and options[0] == '-oControlMaster=auto'
+    and options[1].startswith('-oControlPath=') and options[2] == '-oControlPersist=1'
+)
+with open(os.environ['SSH_ARGS_LOG'], 'a') as log:
+    log.write(json.dumps(options) + '\\n')
 if 'FAKE_SSH_FAIL' in os.environ:
     sys.exit('could not connect')
 os.environ.pop('HERDR_SOCKET_PATH', None)
@@ -172,14 +201,17 @@ class CollectorTest(unittest.TestCase):
             "HERDR_SOCKET_PATH": str(self.root / "missing.sock"),
             "PATH": str(self.root.resolve()) + os.pathsep + os.environ.get("PATH", ""),
             "SSH_LOG": str(self.root / "ssh.log"),
+            "SSH_ARGS_LOG": str(self.root / "ssh-args.log"),
+            "SSH_CONFIG_LOG": str(self.root / "ssh-config.log"),
             "CLI_LOG": str(self.root / "cli.log"),
+            "XDG_RUNTIME_DIR": str(self.root.resolve()),
         })
         env.start()
         self.addCleanup(env.stop)
         timings = patch.multiple(ap, LOCAL_REFRESH_SECONDS=60, RELAY_REFRESH_SECONDS=60,
                                  REMOTE_REFRESH_SECONDS=61, FAILED_REFRESH_SECONDS=62,
                                  LOCAL_MIN_REFRESH_SECONDS=0, LOCAL_FAST_WINDOW_SECONDS=0,
-                                 LATE_REPLY_SECONDS=60)
+                                 LATE_REPLY_SECONDS=60, RELAY_CONTROL_PATH_BYTES=4096)
         timings.start()
         self.addCleanup(timings.stop)
 
@@ -190,7 +222,7 @@ class CollectorTest(unittest.TestCase):
         path.chmod(0o700)
         return path
 
-    def server(self, relative_path="herdr.sock"):
+    def server(self, relative_path="herdr.sock", *, hold_subscription=False):
         path = self.root / relative_path
         path.parent.mkdir(exist_ok=True)
         server = FakeServer(str(path))
@@ -198,6 +230,9 @@ class CollectorTest(unittest.TestCase):
         worker.start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
+        if hold_subscription:
+            server.subscription_gate = threading.Event()
+            self.addCleanup(server.subscription_gate.set)
         return server
 
     def collector(self, *endpoints):
@@ -207,6 +242,15 @@ class CollectorTest(unittest.TestCase):
 
     def take(self, items):
         return items.get(timeout=WAIT)
+
+    def await_publish(self, collector, expected, *, skip):
+        deadline = time.monotonic() + WAIT
+        while True:
+            update = collector.published.get(timeout=max(0, deadline - time.monotonic()))
+            if update != skip:
+                self.assertEqual(update, expected)
+                return
+            self.assertLess(time.monotonic(), deadline)
 
     def test_local_socket_events_refresh_and_resubscribe(self):
         server = self.server()
@@ -280,7 +324,7 @@ class CollectorTest(unittest.TestCase):
 
     def test_refresh_during_fetch_reaches_each_endpoint_without_bumping_version(self):
         local = self.server("local.sock")
-        remote = self.server("remote.sock")
+        remote = self.server("remote.sock", hold_subscription=True)
         os.environ["HERDR_SOCKET_PATH"] = local.server_address
         os.environ["FAKE_REMOTE_SOCKET"] = remote.server_address
         local.snapshot_gate = threading.Event()
@@ -300,8 +344,8 @@ class CollectorTest(unittest.TestCase):
         collector.refresh()
         for server in (local, remote):
             self.assertEqual(self.take(server.calls)["method"], "session.snapshot")
-        self.assertEqual({self.take(collector.published), self.take(collector.published)},
-                         {(0, 2, None), (1, 2, None)})
+        # The remote poll can also confirm an unchanged snapshot when nudged.
+        self.await_publish(collector, (0, 2, None), skip=(1, 2, None))
         self.assertEqual(collector.snapshot()[0], 2)
 
     def test_socket_and_ssh_failure_fall_back_to_cli(self):
@@ -323,43 +367,180 @@ class CollectorTest(unittest.TestCase):
         self.assertEqual(collector.relays[1].request("session.snapshot", {}, start=True)["unchanged"], True)
         self.assertEqual(len(Path(os.environ["SSH_LOG"]).read_text().splitlines()), 1)
 
-    def test_dead_relay_falls_back_and_reconnects(self):
+    def test_relay_creates_a_private_control_path(self):
         server = self.server()
+        os.environ["FAKE_REMOTE_SOCKET"] = server.server_address
+        relay = self.collector(REMOTE).relays[1]
+        self.assertIn("result", relay.request("session.snapshot", {}, start=True))
+        path = Path(relay.control)
+        self.assertEqual(path.parent, self.root.resolve() / f"herdr-picker-{os.getuid()}")
+        self.assertEqual(path.name, f"{os.getpid()}-{REMOTE.index}-1")
+        self.assertEqual(path.parent.stat().st_mode & 0o777, 0o700)
+        options = json.loads(Path(os.environ["SSH_ARGS_LOG"]).read_text())
+        self.assertEqual(options, ["-oControlMaster=auto", f"-oControlPath={path}", "-oControlPersist=1"])
+        relay.close()
+        self.assertEqual(relay.control, "")
+
+    def test_relay_preserves_a_user_control_path(self):
+        server = self.server()
+        os.environ["FAKE_REMOTE_SOCKET"] = server.server_address
+        os.environ["FAKE_SSH_CONTROL_PATH"] = "/user/control/%C"
+        log = Path(os.environ["SSH_ARGS_LOG"])
+        for persist, expected in (("no", ["-oControlPersist=1"]), ("yes", []), ("30", [])):
+            with self.subTest(persist=persist), patch.dict(os.environ, {"FAKE_SSH_CONTROL_PERSIST": persist}):
+                relay = self.collector(REMOTE).relays[1]
+                self.assertIn("result", relay.request("session.snapshot", {}, start=True))
+                self.assertEqual(json.loads(log.read_text().splitlines()[-1]), expected)
+                self.assertEqual(relay.control, "")
+                relay.close()
+
+    def test_relay_does_not_share_a_too_long_control_path(self):
+        server = self.server()
+        os.environ["FAKE_REMOTE_SOCKET"] = server.server_address
+        runtime = self.root.resolve() / ("r" * 90)
+        runtime.mkdir()
+        os.environ["XDG_RUNTIME_DIR"] = str(runtime)
+        with patch.object(ap, "RELAY_CONTROL_PATH_BYTES", 86):
+            relay = self.collector(REMOTE).relays[1]
+            self.assertIn("result", relay.request("session.snapshot", {}, start=True))
+            self.assertEqual(json.loads(Path(os.environ["SSH_ARGS_LOG"]).read_text()), [])
+            self.assertEqual(relay.control, "")
+
+    def test_ssh_config_failure_does_not_disable_the_relay(self):
+        server = self.server()
+        os.environ["FAKE_REMOTE_SOCKET"] = server.server_address
+        os.environ["FAKE_SSH_CONFIG_FAIL"] = "1"
+        relay = self.collector(REMOTE).relays[1]
+        self.assertIn("result", relay.request("session.snapshot", {}, start=True))
+        self.assertEqual(json.loads(Path(os.environ["SSH_ARGS_LOG"]).read_text()), [])
+        self.assertEqual(relay.control, "")
+
+    def test_dead_relay_falls_back_and_reconnects(self):
+        server = self.server(hold_subscription=True)
         os.environ["FAKE_REMOTE_SOCKET"] = server.server_address
         with patch.object(ap, "RELAY_RETRY_SECONDS", 0):
             collector = self.collector(REMOTE)
             collector.start()
             self.assertEqual(self.take(collector.published), (1, 1, None))
-            log = Path(os.environ["SSH_LOG"])
-            process = collector.relays[1].process
+            self.take(server.subscriptions)
+            relay = collector.relays[1]
+            process, control = relay.process, relay.control
             os.kill(process.pid, signal.SIGKILL)
             process.wait(timeout=WAIT)
-            collector.refresh()
             self.assertEqual(self.take(collector.published), (1, 2, None))
             self.assertEqual(collector.snapshot()[1][0].name, "cli-remote")
+            self.assertEqual(relay.control, "")
             collector.refresh()
             self.assertEqual(self.take(collector.published), (1, 3, None))
             self.assertEqual(collector.snapshot()[1][0].name, "agent")
-            self.assertEqual(len(log.read_text().splitlines()), 2)
+            self.assertEqual(len(Path(os.environ["SSH_LOG"]).read_text().splitlines()), 2)
+            self.assertEqual(Path(os.environ["SSH_CONFIG_LOG"]).read_text().splitlines(), ["saved-host"])
+            self.assertNotEqual(relay.control, control)
+            self.assertEqual(Path(relay.control).name, f"{os.getpid()}-{REMOTE.index}-2")
+            collector.close()
 
-    def test_relay_focus_returns_herdr_error_or_success(self):
+    def test_remote_status_event_refreshes_and_resubscribes_before_the_poll_deadline(self):
         server = self.server()
         os.environ["FAKE_REMOTE_SOCKET"] = server.server_address
-        collector = self.collector(REMOTE)
-        collector.start()
-        self.take(collector.published)
-        self.take(server.calls)
-        agent = collector.snapshot()[1][0]
-        server.focus_error = "Pane is no longer available"
-        self.assertEqual(collector.focus(agent), server.focus_error)
-        request = self.take(server.calls)
-        self.assertEqual((request["method"], request["params"]), ("agent.focus", {"target": "w1:p1"}))
-        server.focus_error = None
-        self.assertIsNone(collector.focus(agent))
-        self.assertEqual(self.take(server.calls)["method"], "agent.focus")
+        with patch.object(ap, "RELAY_REFRESH_SECONDS", 10):
+            collector = self.collector(REMOTE)
+            collector.start()
+            self.assertEqual(self.take(collector.published), (1, 1, None))
+            events, subscription = self.take(server.subscriptions)
+            self.assertTrue(all({"type": event} in events for event in ap.LOCAL_EVENTS))
+            self.assertIn({"type": "pane.agent_status_changed", "pane_id": "w1:p1"}, events)
+            self.assertEqual(self.take(collector.published), (1, 1, None))  # subscription acknowledgement
+            server.data = snapshot(status="blocked", pane="w1:p3")
+            subscription.sendall(b'{"type":"pane.agent_status_changed"}\n')
+            self.assertEqual(self.take(collector.published), (1, 2, None))
+            self.assertEqual(collector.snapshot()[1][0].status, "blocked")
+            events, _ = self.take(server.subscriptions)
+            self.assertIn({"type": "pane.agent_status_changed", "pane_id": "w1:p3"}, events)
+            self.assertNotIn({"type": "pane.agent_status_changed", "pane_id": "w1:p1"}, events)
+            collector.close()
+
+    def test_remote_subscription_rejection_still_polls_without_retrying_in_a_loop(self):
+        server = self.server()
+        server.subscription_error = True
+        os.environ["FAKE_REMOTE_SOCKET"] = server.server_address
+        with patch.object(ap, "RELAY_REFRESH_SECONDS", 0.2):
+            collector = self.collector(REMOTE)
+            collector.start()
+            self.assertEqual(self.take(collector.published), (1, 1, None))
+            self.assertIsNone(self.take(server.subscriptions))
+            self.assertEqual(self.take(collector.published), (1, 1, None))  # rejection data
+            server.data = snapshot(status="done")
+            self.await_publish(collector, (1, 2, None), skip=(1, 1, None))
+            self.assertEqual(collector.snapshot()[1][0].status, "done")
+            self.assertEqual(self.take(collector.published), (1, 2, None))
+            self.assertTrue(server.subscriptions.empty())
+            collector.close()
+
+    def test_relay_focus_interrupts_a_held_poll_and_returns_herdr_error_or_success(self):
+        server = self.server(hold_subscription=True)
+        os.environ["FAKE_REMOTE_SOCKET"] = server.server_address
+        with patch.object(ap, "RELAY_REFRESH_SECONDS", 10):
+            collector = self.collector(REMOTE)
+            collector.start()
+            self.take(collector.published)
+            self.take(server.calls)
+            self.take(server.subscriptions)  # held with no event or acknowledgement
+            agent = collector.snapshot()[1][0]
+            server.focus_error = "Pane is no longer available"
+            result = queue.Queue()
+            worker = threading.Thread(target=lambda: result.put(collector.focus(agent)), daemon=True)
+            worker.start()
+            self.assertEqual(self.take(result), server.focus_error)
+            request = self.take(server.calls)
+            self.assertEqual((request["method"], request["params"]), ("agent.focus", {"target": "w1:p1"}))
+            server.focus_error = None
+            self.assertIsNone(collector.focus(agent))
+            self.assertEqual(self.take(server.calls)["method"], "agent.focus")
+            collector.close()
+
+    def test_refresh_interrupts_a_held_remote_poll(self):
+        server = self.server(hold_subscription=True)
+        os.environ["FAKE_REMOTE_SOCKET"] = server.server_address
+        with patch.object(ap, "RELAY_REFRESH_SECONDS", 10):
+            collector = self.collector(REMOTE)
+            collector.start()
+            self.take(collector.published)
+            self.take(server.calls)
+            self.take(server.subscriptions)
+            server.data = snapshot(status="done")
+            collector.refresh()
+            self.assertEqual(self.take(server.calls)["method"], "session.snapshot")
+            self.assertEqual(self.take(collector.published), (1, 1, None))  # interrupted poll
+            self.assertEqual(self.take(collector.published), (1, 2, None))  # refreshed snapshot
+            self.assertEqual(collector.snapshot()[1][0].status, "done")
+            collector.close()
+
+    def test_nudge_before_the_write_cancels_the_next_wait(self):
+        server = self.server(hold_subscription=True)
+        os.environ["FAKE_REMOTE_SOCKET"] = server.server_address
+        relay = self.collector(REMOTE).relays[1]
+        self.assertIn("result", relay.request("session.snapshot", {}, start=True))
+        server.data = snapshot(status="done")
+        relay.nudge()
+        result = queue.Queue()
+
+        def poll():
+            result.put(relay.request("session.snapshot", {}, start=True, wait=10))
+
+        worker = threading.Thread(target=poll, daemon=True)
+        worker.start()
+        response = self.take(result)
+        self.assertEqual(response["result"]["snapshot"], server.data)
+
+        worker = threading.Thread(target=poll, daemon=True)
+        worker.start()
+        self.take(server.subscriptions)  # the following request must actually wait
+        relay.nudge()
+        self.assertTrue(self.take(result)["unchanged"])
+        worker.join(WAIT)
 
     def test_inflight_relay_poll_and_focus_get_their_own_responses(self):
-        server = self.server()
+        server = self.server(hold_subscription=True)
         os.environ["FAKE_REMOTE_SOCKET"] = server.server_address
         collector = self.collector(REMOTE)
         collector.start()
@@ -385,7 +566,7 @@ class CollectorTest(unittest.TestCase):
         finally:
             gate.set()
         self.assertEqual(self.take(focus_result), server.focus_error)
-        self.assertEqual(self.take(collector.published), (1, 2, None))
+        self.await_publish(collector, (1, 2, None), skip=(1, 1, None))
         self.assertEqual(collector.snapshot()[1][0].status, "working")
         thread.join(WAIT)
 
@@ -595,13 +776,14 @@ class CollectorTest(unittest.TestCase):
             collector.close()
 
     def test_resume_keeps_agents_and_unchanged_relay_confirms_them(self):
-        server = self.server()
+        server = self.server(hold_subscription=True)
         os.environ["FAKE_REMOTE_SOCKET"] = server.server_address
-        with patch.object(ap, "RELAY_REFRESH_SECONDS", 0.2):
+        with patch.object(ap, "RELAY_REFRESH_SECONDS", 10):
             collector = self.collector(REMOTE)
             collector.start()
             self.assertEqual(self.take(server.calls)["method"], "session.snapshot")
             self.assertEqual(self.take(collector.published), (1, 1, None))
+            self.take(server.subscriptions)
             process = collector.relays[1].process
             saved = collector.snapshot()[1]
             collector.pause()
@@ -624,7 +806,7 @@ class CollectorTest(unittest.TestCase):
             collector.close()
 
     def test_stale_relay_response_neither_replaces_nor_confirms_resumed_agents(self):
-        server = self.server()
+        server = self.server(hold_subscription=True)
         os.environ["FAKE_REMOTE_SOCKET"] = server.server_address
         collector = self.collector(REMOTE)
         collector.start()
@@ -646,13 +828,13 @@ class CollectorTest(unittest.TestCase):
         self.assertEqual(self.take(server.calls)["method"], "session.snapshot")
         self.assertEqual(collector.snapshot(), (2, saved, {}, set()))
         fresh.set()
-        self.assertEqual(self.take(collector.published), (1, 3, None))
+        self.await_publish(collector, (1, 3, None), skip=(1, 1, None))
         self.assertEqual(collector.snapshot()[1][0].status, "working")
         self.assertEqual(collector.snapshot()[3], {1})
 
     def test_resume_confirms_local_agents_while_the_relay_is_blocked(self):
         local = self.server("local.sock")
-        remote = self.server("remote.sock")
+        remote = self.server("remote.sock", hold_subscription=True)
         os.environ["HERDR_SOCKET_PATH"] = local.server_address
         os.environ["FAKE_REMOTE_SOCKET"] = remote.server_address
         collector = self.collector(LOCAL, REMOTE)
@@ -672,7 +854,7 @@ class CollectorTest(unittest.TestCase):
         self.assertEqual(collector.snapshot()[3], {0, 1})
 
     def test_resume_replaces_dead_relay_without_waiting_for_retry(self):
-        server = self.server()
+        server = self.server(hold_subscription=True)
         os.environ["FAKE_REMOTE_SOCKET"] = server.server_address
         collector = self.collector(REMOTE)
         collector.start()
@@ -687,12 +869,13 @@ class CollectorTest(unittest.TestCase):
         self.assertIsNot(collector.relays[1].process, process)
 
     def test_relay_closes_after_paused_idle_limit_then_reconnects(self):
-        server = self.server()
+        server = self.server(hold_subscription=True)
         os.environ["FAKE_REMOTE_SOCKET"] = server.server_address
-        with patch.object(ap, "RELAY_IDLE_SECONDS", 0.01):
+        with patch.multiple(ap, RELAY_IDLE_SECONDS=0.01, RELAY_REFRESH_SECONDS=10):
             collector = self.collector(REMOTE)
             collector.start()
             self.take(collector.published)
+            self.take(server.subscriptions)
             process = collector.relays[1].process
             collector.pause()
             process.wait(timeout=WAIT)
@@ -745,7 +928,7 @@ class CollectorTest(unittest.TestCase):
 
     def test_close_interrupts_an_inflight_resume_on_both_endpoints(self):
         local = self.server("local.sock")
-        remote = self.server("remote.sock")
+        remote = self.server("remote.sock", hold_subscription=True)
         os.environ["HERDR_SOCKET_PATH"] = local.server_address
         os.environ["FAKE_REMOTE_SOCKET"] = remote.server_address
         collector = self.collector(LOCAL, REMOTE)

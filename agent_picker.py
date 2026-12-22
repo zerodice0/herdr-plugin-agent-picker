@@ -50,6 +50,7 @@ LATE_REPLY_SECONDS = 0.005
 RELAY_REFRESH_SECONDS = 1.0
 RELAY_RETRY_SECONDS = 15.0
 RELAY_IDLE_SECONDS = 30 * 60.0
+RELAY_CONTROL_PATH_BYTES = 103 - 17  # macOS's socket limit, less ssh's temporary suffix
 REMOTE_REFRESH_SECONDS = 5.0
 FAILED_REFRESH_SECONDS = 15.0
 LOCAL_TIMEOUT_SECONDS = 5.0
@@ -60,39 +61,128 @@ LOCAL_EVENTS = (
 )
 
 RELAY_PREFIX = b"\x1eherdr-picker: "
-RELAY_SOURCE = r"""
+RELAY_SOURCE = "local_events = " + repr(LOCAL_EVENTS) + r"""
 import json
 import os
+import select
 import socket
-import sys
+import time
 
 path = os.environ.get("HERDR_SOCKET_PATH") or os.path.join(
     os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "herdr", "herdr.sock"
 )
 keys = ("workspaces", "tabs", "agents", "focused_workspace_id")
 previous = None
-for line in sys.stdin.buffer:
-    request = json.loads(line)
+events = None
+panes = watched = frozenset()
+dirty = False
+snapshot_at = retry_at = 0.0
+
+
+def reply(request, response):
+    response["id"] = request["id"]
+    print("\x1eherdr-picker: " + json.dumps(response, separators=(",", ":")), flush=True)
+
+
+def answer(request):
+    global previous, panes, dirty, snapshot_at
     force = request.pop("force", False)
+    is_snapshot = request["method"] == "session.snapshot"
+    if is_snapshot:
+        dirty = False
+        snapshot_at = time.monotonic() + 0.05
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
             conn.settimeout(5)
             conn.connect(path)
-            conn.sendall(json.dumps(request).encode() + b"\n" if force else line)
+            conn.sendall(json.dumps(request).encode() + b"\n")
             with conn.makefile("rb") as replies:
                 response = json.loads(replies.readline())
-        if request["method"] == "session.snapshot" and "result" in response:
+        if is_snapshot and "result" in response:
             source = response["result"]["snapshot"]
             snapshot = {key: source[key] for key in keys if key in source}
             if not force and snapshot == previous:
                 response = {"unchanged": True}
             else:
+                panes = frozenset(item["pane_id"] for item in snapshot.get("agents") or []
+                                  if item.get("pane_id"))
                 previous = snapshot
                 response = {"result": {"snapshot": snapshot}}
     except (OSError, ValueError, KeyError, TypeError) as error:
         response = {"relay_error": str(error)}
-    response["id"] = request["id"]
-    print("\x1eherdr-picker: " + json.dumps(response, separators=(",", ":")), flush=True)
+    reply(request, response)
+
+
+def drop_events():
+    global events, retry_at
+    if events is not None:
+        events.close()
+        events = None
+    retry_at = time.monotonic() + 5
+
+
+def subscribe():
+    global events, watched
+    if (events is not None and panes == watched) or time.monotonic() < retry_at:
+        return
+    if events is not None:
+        events.close()
+    try:
+        events = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        events.setblocking(False)
+        events.connect(path)
+        subscriptions = [{"type": event} for event in local_events]
+        subscriptions.extend({"type": "pane.agent_status_changed", "pane_id": pane}
+                             for pane in sorted(panes))
+        request = {"id": "picker-events", "method": "events.subscribe",
+                   "params": {"subscriptions": subscriptions}}
+        events.sendall(json.dumps(request).encode() + b"\n")
+        watched = panes
+    except OSError:
+        drop_events()
+
+
+held = None
+deadline = 0.0
+pending = bytearray()
+while True:
+    due = min(deadline, snapshot_at) if dirty else deadline
+    timeout = None if held is None else max(0, due - time.monotonic())
+    ready = select.select([0] if events is None else [0, events], [], [], timeout)[0]
+    if events in ready:
+        try:
+            if events.recv(65536):
+                dirty = True
+            else:
+                drop_events()
+        except OSError:
+            drop_events()
+    if 0 in ready:
+        chunk = os.read(0, 65536)
+        if not chunk:
+            break
+        pending.extend(chunk)
+        while True:
+            end = pending.find(b"\n")
+            if end < 0:
+                break
+            line = pending[:end]
+            del pending[:end + 1]
+            if held is not None:
+                reply(held, {"unchanged": True})
+                held = None
+            if line:
+                request = json.loads(line)
+                wait = request.pop("wait", 0)
+                if wait and request["method"] == "session.snapshot":
+                    held = request
+                    deadline = time.monotonic() + wait
+                    subscribe()
+                else:
+                    answer(request)
+    if held is not None and time.monotonic() >= (min(deadline, snapshot_at) if dirty else deadline):
+        answer(held)
+        held = None
 """
 
 
@@ -600,45 +690,145 @@ class _Relay:
         self.collector = collector
         self.endpoint = endpoint
         self.lock = threading.Lock()
+        self.write_lock = threading.Condition(threading.Lock())
         self.process = None
+        self.control = ""
+        self.config = None
+        self.config_read = False
+        self.spawns = 0
+        self.nudged = False
+        self.foreground = 0
         self.sequence = 0
         self.retry_at = 0.0
 
+    def _control_path(self) -> str:
+        import stat
+
+        runtime = os.environ.get("XDG_RUNTIME_DIR")
+        if not runtime:
+            import tempfile
+
+            try:
+                runtime = tempfile.gettempdir()
+            except OSError:
+                return ""
+        uid = os.getuid()
+        directory = os.path.join(runtime, f"herdr-picker-{uid}")
+        path = os.path.join(directory, f"{os.getpid()}-{self.endpoint.index}-{self.spawns}")
+        if "%" in path or len(os.fsencode(path)) > RELAY_CONTROL_PATH_BYTES:
+            return ""
+        try:
+            try:
+                os.mkdir(directory, 0o700)
+            except FileExistsError:
+                pass
+            info = os.lstat(directory)
+        except OSError:
+            return ""
+        return path if stat.S_ISDIR(info.st_mode) and info.st_uid == uid and not info.st_mode & 0o077 else ""
+
+    def _start(self) -> None:
+        import shlex
+
+        if not self.config_read:
+            self.config_read = True
+            try:
+                output = self.collector._cli(["ssh", "-G", "--", self.endpoint.target], LOCAL_TIMEOUT_SECONDS)
+                settings = (line.split(None, 1) for line in output.splitlines())
+                self.config = dict(parts for parts in settings if len(parts) == 2)
+            except (OSError, RuntimeError, ValueError):
+                pass
+        self.spawns += 1
+        control = ""
+        options = []
+        if self.config is not None:
+            if self.config.get(b"controlpath", b"none") != b"none":
+                if self.config.get(b"controlpersist") == b"no":
+                    options = ["-oControlPersist=1"]
+            else:
+                control = self._control_path()
+                if control:
+                    options = ["-oControlMaster=auto", "-oControlPath=" + control, "-oControlPersist=1"]
+        process = self.collector._spawn([
+            "ssh", "-T", "-oBatchMode=yes", "-oConnectTimeout=10",
+            "-oStrictHostKeyChecking=yes", "-oClearAllForwardings=yes",
+            "-oForwardAgent=no", "-oForwardX11=no", "-oServerAliveInterval=5",
+            "-oServerAliveCountMax=3", *options, "--", self.endpoint.target,
+            "python3", "-c", shlex.quote(RELAY_SOURCE),
+        ], relay=True)
+        with self.write_lock:
+            self.process = process
+            self.control = control
+
+    def _nudge_locked(self) -> None:
+        if not self.nudged and self.process is not None:
+            try:
+                self.process.stdin.write(b"\n")
+            except (OSError, ValueError):
+                pass
+
+    def nudge(self) -> None:
+        with self.write_lock:
+            self._nudge_locked()
+            self.nudged = True
+
     def request(self, method: str, params: dict, *, start: bool = False, force: bool = False,
-                reconnect: bool = False) -> Optional[dict]:
-        with self.lock:
-            if self.process is None and (not start or not reconnect and time.monotonic() < self.retry_at):
-                return None
-            # A connection left idle may have died without a poll noticing.
-            attempts = 2 if reconnect and self.process is not None else 1
-            for _ in range(attempts):
-                try:
-                    if self.process is None:
-                        import shlex
+                reconnect: bool = False, wait: float = 0, foreground: bool = False) -> Optional[dict]:
+        if foreground:
+            with self.write_lock:
+                self.foreground += 1
+                if self.foreground == 1:
+                    self._nudge_locked()
+        elif start:
+            with self.write_lock:
+                self.write_lock.wait_for(lambda: self.foreground == 0)
+        try:
+            with self.lock:
+                return self._request(method, params, start, force, reconnect, wait)
+        finally:
+            if foreground:
+                with self.write_lock:
+                    self.foreground -= 1
+                    if not self.foreground:
+                        self.write_lock.notify_all()
 
-                        self.process = self.collector._spawn([
-                            "ssh", "-T", "-oBatchMode=yes", "-oConnectTimeout=10",
-                            "-oStrictHostKeyChecking=yes", "-oClearAllForwardings=yes",
-                            "-oForwardAgent=no", "-oForwardX11=no", "-oServerAliveInterval=15",
-                            "-oServerAliveCountMax=2", "--", self.endpoint.target,
-                            "python3", "-c", shlex.quote(RELAY_SOURCE),
-                        ], relay=True)
-                    response = self._exchange(method, params, force)
-                    if "relay_error" in response:
-                        raise RuntimeError(response["relay_error"])
-                    if start and not response.get("unchanged"):
-                        _snapshot_result(response)
-                    return response
-                except _FETCH_ERRORS:
-                    self.retry_at = time.monotonic() + RELAY_RETRY_SECONDS
-                    self._close()
+    def _request(self, method: str, params: dict, start: bool, force: bool,
+                 reconnect: bool, wait: float) -> Optional[dict]:
+        if self.collector.stop.is_set():
             return None
+        if self.process is None and (not start or not reconnect and time.monotonic() < self.retry_at):
+            return None
+        # A connection left idle may have died without a poll noticing.
+        attempts = 2 if reconnect and self.process is not None else 1
+        for _ in range(attempts):
+            try:
+                if self.process is None:
+                    self._start()
+                response = self._exchange(method, params, force, wait)
+                if "relay_error" in response:
+                    raise RuntimeError(response["relay_error"])
+                if start and not response.get("unchanged"):
+                    _snapshot_result(response)
+                return response
+            except _FETCH_ERRORS:
+                self.retry_at = time.monotonic() + RELAY_RETRY_SECONDS
+                self._close()
+        return None
 
-    def _exchange(self, method: str, params: dict, force: bool) -> dict:
+    def _exchange(self, method: str, params: dict, force: bool, wait: float) -> dict:
         process = self.process
         self.sequence += 1
         request_id = str(self.sequence)
-        process.stdin.write(_request_bytes(request_id, method, params, force=force))
+        with self.write_lock:
+            # A blank line already in the pipe can't interrupt a later request.
+            request: Dict[str, object] = {"id": request_id, "method": method, "params": params}
+            if force:
+                request["force"] = True
+            if method == "session.snapshot":
+                if wait and not self.nudged and not self.foreground:
+                    request["wait"] = wait
+                self.nudged = False
+            process.stdin.write(json.dumps(request).encode() + b"\n")
         fd = process.stdout.fileno()
         deadline = time.monotonic() + REMOTE_TIMEOUT_SECONDS
         pending = bytearray()
@@ -663,12 +853,16 @@ class _Relay:
                 del pending[:end + 1]
 
     def _close(self) -> None:
-        process = self.process
-        if process is not None:
+        with self.write_lock:
+            process = self.process
             self.process = None
+            self.control = ""
+            if process is not None:
+                process.stdin.close()
+        if process is not None:
+            # Collector wakes can take write_lock while holding Collector.lock.
             self.collector._discard(process, kill=True)
             process.wait()
-            process.stdin.close()
             process.stdout.close()
 
     def close(self) -> None:
@@ -769,6 +963,8 @@ class Collector:
     def _wake_all(self) -> None:
         for wake in self.wakes.values():
             wake.set()
+        for relay in self.relays.values():
+            relay.nudge()
 
     def _extend_fast(self, now: float) -> None:
         if now >= self.fast_until:
@@ -1125,6 +1321,7 @@ class Collector:
                 idle_closed = True
                 continue
 
+            immediate = fresh or refresh != seen_refresh or not relay_synced
             seen_generation, seen_refresh = generation, refresh
             idle_closed = False
             delay = REMOTE_REFRESH_SECONDS
@@ -1132,14 +1329,15 @@ class Collector:
             try:
                 if relay is not None:
                     response = relay.request("session.snapshot", {}, start=True, force=not relay_synced,
-                                             reconnect=fresh and not initial)
+                                             reconnect=fresh and not initial,
+                                             wait=0 if immediate else RELAY_REFRESH_SECONDS)
                 if response is None:
                     relay_synced = False
                     if not self._current(generation, initial):
                         continue
                     agents = agents_from_snapshot(self._cli_snapshot(endpoint), endpoint)
                 else:
-                    delay = RELAY_REFRESH_SECONDS
+                    delay = 0
                     agents = None if response.get("unchanged") else agents_from_snapshot(
                         _snapshot_result(response), endpoint)
                 accepted = self._publish(index, agents, None, generation, initial=initial)
@@ -1154,7 +1352,7 @@ class Collector:
         """Focus the pane on its own server."""
         endpoint = agent.endpoint
         relay = self.relays.get(endpoint.index)
-        response = relay.request("agent.focus", {"target": agent.pane_id}) if relay is not None else None
+        response = relay.request("agent.focus", {"target": agent.pane_id}, foreground=True) if relay else None
         if response is not None:
             if "error" in response:
                 return _api_error(response, "focus failed")
@@ -1169,31 +1367,21 @@ class Collector:
         return None
 
 
-def attach_argv(pane_id: str, session: str, target: str) -> List[str]:
+def attach_argv(pane_id: str, session: str, target: str, control: str = "") -> List[str]:
     """Open a remote agent's terminal in this one; Herdr cannot switch the client to its machine."""
     import shlex
 
-    return [
+    argv = [
         "ssh", "-t", "-e", "none", "-oBatchMode=yes", "-oConnectTimeout=10",
         "-oStrictHostKeyChecking=yes", "-oClearAllForwardings=yes", "-oForwardAgent=no",
         "-oForwardX11=no", "-oServerAliveInterval=5", "-oServerAliveCountMax=2",
-        "-oLogLevel=ERROR", "--", target,
-        "sh", "-c", shlex.quote(ATTACH_SOURCE), "sh", shlex.quote(pane_id), shlex.quote(session),
+        "-oLogLevel=ERROR", "-oControlMaster=no",
     ]
-
-
-def attach(pane_id: str, session: str, target: str) -> int:
-    import subprocess
-
-    try:
-        print("\x1b[2J\x1b[H Connecting to %s…  Ctrl+B Q closes the agent view" % target, flush=True)
-        code = subprocess.call(attach_argv(pane_id, session, target))
-        if code:
-            input("\r\n The agent view on %s ended (exit %d). Select that machine in the sidebar\r\n"
-                  " to see its agents. Press Enter to close." % (target, code))
-        return code
-    except (EOFError, KeyboardInterrupt):
-        return 1
+    if control:
+        argv.extend(("-S", control))
+    argv.extend(("--", target, "sh", "-c", shlex.quote(ATTACH_SOURCE), "sh",
+                 shlex.quote(pane_id), shlex.quote(session)))
+    return argv
 
 
 def start_machine_list() -> Optional["subprocess.Popen"]:
@@ -1835,7 +2023,7 @@ class Source:
     size: Optional[Tuple[int, int]] = None
     view: Optional[View] = None
     focused_project: Optional[str] = None
-    attach: Optional[Tuple[str, str, str]] = None  # pane, session, SSH target
+    attach: Optional[Tuple[str, str]] = None  # SSH target, shell command
 
 
 class Wakeup:
@@ -2020,8 +2208,14 @@ def serve(window, current: bool, wakeup: Wakeup, process: Optional["subprocess.P
                 focused, finished = picker.finish_focus()
                 if focused is not None:
                     source.focused_project = focused.project
-                    if focused.endpoint.remote:
-                        source.attach = (focused.pane_id, focused.endpoint.session, focused.endpoint.target)
+                    endpoint = focused.endpoint
+                    if endpoint.remote:
+                        import shlex
+
+                        relay = collector.relays.get(endpoint.index)
+                        control = str(relay.control) if relay is not None else ""
+                        source.attach = (endpoint.target, shlex.join(
+                            attach_argv(focused.pane_id, endpoint.session, endpoint.target, control)))
                     return 0
                 dirty = dirty or finished
 
@@ -2081,8 +2275,6 @@ def run(current: bool, wakeup: Wakeup, process: Optional["subprocess.Popen"], so
 
 def main(argv: Sequence[str]) -> int:
     args = list(argv)
-    if len(args) == 4 and args[0] == "attach":
-        return attach(*args[1:])
     if args not in (["tui"], ["tui", "--project", "current"]):
         print("usage: agent_picker.py tui [--project current]", file=sys.stderr)
         return 2
@@ -2110,7 +2302,12 @@ def main(argv: Sequence[str]) -> int:
         for sig, handler in handlers.items():
             signal.signal(sig, handler)
         wakeup.close()
-    return attach(*source.attach) if source.attach is not None else code
+    if source.attach is not None:
+        script = os.path.join(os.path.dirname(__file__), "open.sh")
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os.execv("/bin/sh", ["/bin/sh", script, "--attach", *source.attach])
+    return code
 
 
 if __name__ == "__main__":
