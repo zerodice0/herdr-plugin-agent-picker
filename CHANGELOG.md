@@ -4,6 +4,8 @@ All notable changes to this project are documented here.
 
 ## [Unreleased]
 
+- Replace the ready picker process of the previous version when `Keep agent picker ready` runs after an update. The old process kept running, so popups stayed on the slower path until the Herdr server restarted.
+
 ## [0.4.0] - 2026-12-22
 
 - Open an agent on another machine inside the popup when Enter is pressed, instead of only focusing it there and asking you to select the machine in the sidebar. `Ctrl+B` `Q` closes it.

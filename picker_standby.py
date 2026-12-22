@@ -58,8 +58,21 @@ def lock_file(directory: Path):
     return os.fdopen(fd, "ab")
 
 
-def lock_standby(fd: int) -> bool:
+def stop_other_checkout(directory: Path) -> bool:
+    """Stop a standby that serves another checkout, such as the one an update replaced."""
+    try:
+        pid, root, _ = (directory / "ready").read_text(encoding="utf-8").splitlines()
+        if root == os.getcwd() or int(pid) <= 0:
+            return False
+        os.kill(int(pid), signal.SIGTERM)
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def lock_standby(fd: int, directory: Path) -> bool:
     deadline = time.monotonic() + 10
+    stopped = False
     while True:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -68,6 +81,8 @@ def lock_standby(fd: int) -> bool:
             left = deadline - time.monotonic()
             if left <= 0:
                 return False
+            # Only the lock holder advertises itself, and not while it shows a popup.
+            stopped = stopped or stop_other_checkout(directory)
             time.sleep(min(0.05, left))
 
 
@@ -483,7 +498,7 @@ def main() -> int:
     handlers = {sig: signal.signal(sig, standby.on_signal) for sig in STOP_SIGNALS}
     try:
         with lock_file(directory) as lock:
-            if not lock_standby(lock.fileno()):
+            if not lock_standby(lock.fileno(), directory):
                 return 0
             try:
                 sweep_mailboxes(directory)

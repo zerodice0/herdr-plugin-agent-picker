@@ -196,8 +196,8 @@ printf '\\n'
         connection.sendall(b'{"result":{"type":"subscription_started"}}\n')
         return connection
 
-    def launch_standby(self):
-        process = subprocess.Popen([sys.executable, "-m", "picker_standby"], cwd=self.root,
+    def launch_standby(self, root=None):
+        process = subprocess.Popen([sys.executable, "-m", "picker_standby"], cwd=root or self.root,
                                    env=self.env, stdin=subprocess.DEVNULL,
                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
@@ -214,16 +214,16 @@ printf '\\n'
         self.addCleanup(popup.close)
         return popup
 
-    def wait_ready(self, pid, previous=None):
+    def wait_ready(self, pid, previous=None, root=None):
         deadline = time.monotonic() + TIMEOUT
         while time.monotonic() < deadline:
             if self.ready.exists():
                 try:
-                    owner, root, slot = self.ready.read_text(encoding="utf-8").splitlines()
+                    owner, advertised, slot = self.ready.read_text(encoding="utf-8").splitlines()
                 except FileNotFoundError:
                     continue
                 if owner == str(pid) and slot != previous:
-                    self.assertEqual(root, str(self.root))
+                    self.assertEqual(advertised, str(root or self.root))
                     return slot
             time.sleep(0.01)
         self.fail(f"standby {pid} did not advertise a new slot")
@@ -461,6 +461,27 @@ exit 17
         self.wait_ready(second.pid, generation)
         replacement.close()
         self.assert_stopped(second)
+
+    def test_updated_checkout_replaces_the_old_standby_after_its_popup(self):
+        old, _, _ = self.running()
+        popup = self.open()
+        popup.read(b"PICK")
+        updated = self.root / "updated"
+        updated.mkdir()
+        for filename in ("open.sh", "picker_standby.py", "herdr-plugin.toml", "agent_picker.py"):
+            shutil.copyfile(self.root / filename, updated / filename)
+        (updated / "socket").symlink_to(self.root / "socket")
+        new = self.launch_standby(updated)
+        readable, _, _ = select.select([self.listener], [], [], 0.3)
+        self.assertFalse(readable, "the open popup was taken over")
+        self.assertIsNone(old.poll())
+        os.write(popup.master, b"q")
+        popup.read()
+        self.assertEqual(popup.process.returncode, 0)
+        self.accept()
+        self.wait_ready(new.pid, root=updated)
+        self.assertEqual(old.communicate(timeout=TIMEOUT), (b"", b""))
+        self.assertEqual(old.returncode, 0)
 
     def test_server_eof_cleans_up_idle_and_active_standby(self):
         stale_cache = self.directory / "reload-stale"
