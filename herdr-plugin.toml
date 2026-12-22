@@ -43,7 +43,7 @@ title = "Agent picker"
 placement = "popup"
 width = "80%"
 height = "70%"
-command = ["python3", "agent_picker.py", "tui"]
+command = ["python3", "-m", "agent_picker", "tui"]
 
 [[panes]]
 id = "picker-project"
@@ -51,4 +51,4 @@ title = "Agent picker (current project)"
 placement = "popup"
 width = "80%"
 height = "70%"
-command = ["python3", "agent_picker.py", "tui", "--project", "current"]
+command = ["python3", "-m", "agent_picker", "tui", "--project", "current"]

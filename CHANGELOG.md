@@ -4,6 +4,18 @@ All notable changes to this project are documented here.
 
 ## [Unreleased]
 
+- Open with the agents already listed instead of showing `loading…` for a fifth of a second, show local state changes within about a tenth of a second, and use less CPU while the popup stays open.
+- Read saved machines every second over one SSH connection per popup, and focus remote agents over it. Machines without `python3` or with a named session keep using `herdr --machine`.
+- Focus the agent that was selected on screen when Enter was pressed, even if it leaves the filtered list at that moment; this could focus another agent or crash the picker.
+- Keep the cursor in place when the selected agent disappears from the list.
+- Show that a focus is in progress and let `Esc` close the picker meanwhile.
+- Keep the remembered machine filter when `herdr machine list` fails, and show the reason.
+- Stop leftover `ssh` processes when a machine times out or the picker closes.
+- Save the view when the popup is closed by a signal, and close on `Ctrl+C` without a traceback.
+- Cut rows at the right edge of narrow popups instead of wrapping into the next line, and align text with combining characters.
+- Match typed Hangul against names that macOS stores in decomposed form.
+- Refresh every machine on `r`, including one that is being read at that moment.
+
 ## [0.2.1] - 2026-12-21
 
 - Mark the machine when saved machines are listed: a divider naming the machine wherever the list moves to another machine, and a machine column with `@<label>` in bold green for other machines and the local label dimmed. While a remote agent is selected, the footer says which machine Enter focuses it on and that the client still needs that machine selected in the sidebar.

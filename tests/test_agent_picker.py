@@ -2,6 +2,7 @@ import json
 import os
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
@@ -161,6 +162,14 @@ class StateTest(unittest.TestCase):
             ap.save_view(state, view)
             self.assertEqual(ap.load_view(state), view)
 
+    def test_state_round_trips_label_with_lone_surrogate(self):
+        with tempfile.TemporaryDirectory() as state:
+            view = ap.View(project="project\udcff")
+            ap.save_view(state, view)
+            self.assertEqual(ap.load_view(state), view)
+            ap.record_usage(state, view.project)
+            self.assertEqual(ap.load_usage(state)[view.project][0], 1)
+
     def test_missing_or_broken_state_gives_default_view(self):
         self.assertEqual(ap.load_view(None), ap.View())
         with tempfile.TemporaryDirectory() as state:
@@ -190,28 +199,43 @@ class PickerKeysTest(unittest.TestCase):
         def __init__(self, agents, endpoints=(LOCAL,)):
             self.agents = agents
             self.endpoints = list(endpoints)
+            self.version = 0
+            self.errors = {}
+            self.loaded = {e.index for e in self.endpoints}
             self.refreshed = False
+            self.focused = []
+            self.release_focus = threading.Event()
+            self.notified = threading.Event()
+            self.focus_error = None
 
         def snapshot(self):
-            return 0, list(self.agents), {}, {e.index for e in self.endpoints}
+            return self.version, list(self.agents), dict(self.errors), set(self.loaded)
 
         def refresh(self):
             self.refreshed = True
+
+        def focus(self, agent):
+            self.focused.append(agent)
+            self.release_focus.wait()
+            return self.focus_error
+
+        def notify(self):
+            self.notified.set()
 
     def picker(self, view=None):
         picker = ap.Picker(self.FakeCollector([
             agent("idle", "idle", 1, name="idle-agent"), agent("blocked", "blocked", 2, name="blocked-agent"),
             agent("done", "done", 3, name="done-agent"),
         ]), view or ap.View())
-        picker.compute_rows()
+        picker.update()
         return picker
 
-    def two_machine_picker(self, view=None):
+    def two_machine_picker(self, view=None, machine_error=None):
         picker = ap.Picker(self.FakeCollector([
             agent("l-cafe", "idle", 1, project="cafe"), agent("l-alc", "working", 2, project="alchemist"),
             agent("r-alc", "done", 3, REMOTE, project="alchemist"),
-        ], (LOCAL, REMOTE)), view or ap.View(), usage={"alchemist": (3, 1.0)})
-        picker.compute_rows()
+        ], (LOCAL, REMOTE)), view or ap.View(), usage={"alchemist": (3, 1.0)}, machine_error=machine_error)
+        picker.update()
         return picker
 
     def ids(self, picker):
@@ -221,7 +245,6 @@ class PickerKeysTest(unittest.TestCase):
         result = None
         for key in keys:
             result = picker.handle(key)
-            picker.compute_rows()
         return result
 
     def test_goto_style_status_keys_and_sort_toggle(self):
@@ -244,10 +267,60 @@ class PickerKeysTest(unittest.TestCase):
         self.press(picker, "/", "d", "o", "n")
         self.assertEqual(picker.query, "don")
         self.assertEqual([a.pane_id for a in picker.rows], ["done"])
-        self.assertEqual(self.press(picker, "\n"), "focus")
         self.assertIsNone(self.press(picker, "\x1b"))
         self.assertEqual((picker.query, len(picker.rows)), ("", 3))
         self.assertEqual(self.press(picker, "\x1b"), "close")
+
+    def test_focus_uses_displayed_selection_even_when_current_data_is_empty(self):
+        picker = self.two_machine_picker(ap.View(status="done"))
+        target = picker.rows[0]
+        collector = picker.collector
+        self.addCleanup(collector.release_focus.set)
+        collector.agents = []
+        collector.version += 1
+        self.press(picker, "\n")
+        self.assertIs(picker.focusing, target)
+        self.assertIn("Focusing on rogallyx", ap.footer_text(picker, {}, {0, 1}))
+        self.press(picker, "\n")
+        picker.update()
+        self.assertEqual(picker.rows, [])
+        self.press(picker, "\n")
+        self.assertEqual(self.press(picker, "\x1b"), "close")
+        collector.release_focus.set()
+        self.assertTrue(collector.notified.wait(1))
+        self.assertEqual(collector.focused, [target])
+        self.assertEqual(picker.finish_focus(), (target, True))
+
+    def test_focus_failure_allows_retry_and_shows_error(self):
+        picker = self.picker()
+        collector = picker.collector
+        collector.focus_error = "pane closed"
+        collector.release_focus.set()
+        self.press(picker, "\n")
+        self.assertTrue(collector.notified.wait(1))
+        self.assertEqual(picker.finish_focus(), (None, True))
+        self.assertIsNone(picker.focusing)
+        self.assertIn("winmini: pane closed", ap.footer_text(picker, {}, {0}))
+        collector.notified.clear()
+        collector.focus_error = None
+        self.press(picker, "j", "\n")
+        self.assertTrue(collector.notified.wait(1))
+        self.assertEqual(picker.finish_focus(), (picker.rows[1], True))
+
+    def test_disappearing_selection_preserves_row_position_but_filter_resets_it(self):
+        picker = self.two_machine_picker()
+        self.press(picker, "j")
+        picker.collector.agents = [a for a in picker.collector.agents if a.pane_id != "l-alc"]
+        picker.collector.version += 1
+        picker.update()
+        self.assertEqual(picker.selected, (0, "l-cafe"))
+        self.press(picker, "e")
+        self.assertEqual(picker.selected, (1, "r-alc"))
+        self.press(picker, "j")
+        picker.collector.agents = [a for a in picker.collector.agents if a.pane_id != "l-cafe"]
+        picker.collector.version += 1
+        picker.update()
+        self.assertEqual(picker.selected, (1, "r-alc"))
 
     def test_ready_key_and_jamo(self):
         picker = self.picker()
@@ -311,12 +384,91 @@ class PickerKeysTest(unittest.TestCase):
         self.assertIsNone(picker.view.machine)
         self.assertIn("m-9", picker.message)
 
+    def test_machine_list_failure_disables_filter_without_forgetting_it(self):
+        for key, expected in (("s", "m-1"), ("m", "local"), ("x", None)):
+            with self.subTest(key=key), tempfile.TemporaryDirectory() as state:
+                picker = self.two_machine_picker(ap.View(machine="m-1"), "list timed out")
+                self.assertEqual(len(picker.rows), 3)
+                self.assertNotIn("rogallyx", picker.active_filters())
+                self.assertIn("saved machines unavailable: list timed out",
+                              ap.footer_text(picker, {}, {0, 1}))
+                self.press(picker, key)
+                ap.save_view(state, picker.view)
+                self.assertEqual(ap.load_view(state).machine, expected)
+
+
+class LayoutTest(unittest.TestCase):
+    class Window:
+        def __init__(self, height, width):
+            self.height = height
+            self.width = width
+
+        def getmaxyx(self):
+            return self.height, self.width
+
+        def erase(self):
+            self.writes = []
+
+        def refresh(self):
+            pass
+
+        def addstr(self, row, col, text, attr):
+            assert 0 <= row < self.height
+            assert 0 <= col < self.width
+            assert col + ap.text_width(text) <= self.width
+            self.writes.append((row, text))
+
+    colors = dict.fromkeys(("accent", "dim", "recap", "remote", "error"), 0)
+
+    def test_agent_and_project_rows_stay_within_columns_and_rows(self):
+        remote = ap.Endpoint(1, "remote-machine-label", "m-1")
+        target = agent("r", "done", 1, remote, name="long-agent-name" * 4,
+                       workspace="긴작업공간" * 10, project="long-project-name" * 4)
+        picker = ap.Picker(PickerKeysTest.FakeCollector([target], (LOCAL, remote)), ap.View())
+        picker.update()
+        for mode in ("agents", "projects"):
+            if mode == "projects":
+                picker.open_projects()
+            for height, width in ((1, 1), (2, 2), (4, 2), (6, 12), (12, 64)):
+                with self.subTest(height=height, width=width, mode=mode):
+                    window = self.Window(height, width)
+                    ap.draw(window, picker, self.colors)
+                    if width == 64:
+                        name = target.name if mode == "agents" else target.project
+                        self.assertTrue(any(text.startswith(name[:20]) for _, text in window.writes))
+
+    def test_loaded_then_failed_endpoint_does_not_hide_loading(self):
+        collector = PickerKeysTest.FakeCollector([], (LOCAL, REMOTE))
+        collector.loaded = {LOCAL.index}
+        collector.errors = {LOCAL.index: "disconnected"}
+        picker = ap.Picker(collector, ap.View())
+        picker.update()
+        window = self.Window(12, 64)
+        ap.draw(window, picker, self.colors)
+        self.assertTrue(any("loading…" in text for row, text in window.writes if row == 2))
+        collector.loaded.add(REMOTE.index)
+        self.assertTrue(picker.update())  # a successful empty response need not change the version
+        ap.draw(window, picker, self.colors)
+        self.assertTrue(any("no matching agents" in text for row, text in window.writes if row == 2))
+
 
 class FitTest(unittest.TestCase):
     def test_wide_characters_are_truncated_by_terminal_cells(self):
         self.assertEqual(ap.fit("🟩 [메인] green-owl", 10), "🟩 [메인]…")
         self.assertEqual(ap.text_width(ap.fit("🟩 [메인] green-owl", 10)), 10)
         self.assertEqual(ap.fit("ab", 4), "ab  ")
+
+    def test_terminal_width_for_marks_format_characters_and_hangul_jamo(self):
+        text = "각\ud7b0\ud7ff\u034f\u20dd\u200d"
+        self.assertEqual(ap.text_width(text), 2)
+        self.assertEqual(ap.fit(text + "abc", 3), text + "…")
+        for char in text[1:]:
+            self.assertEqual(ap.cell_width(char), 0)
+
+    def test_fit_replaces_terminal_controls_and_surrogates(self):
+        text = "A\0\t\r\n\x1b\x7f\x80\ud800Z"
+        self.assertEqual(ap.fit(text, 10), "A        Z")
+        self.assertEqual(ap.fit(text, 4), "A  …")
 
 
 if __name__ == "__main__":
