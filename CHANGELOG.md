@@ -4,6 +4,8 @@ All notable changes to this project are documented here.
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-22
+
 - Open an agent on another machine inside the popup when Enter is pressed, instead of only focusing it there and asking you to select the machine in the sidebar. `Ctrl+B` `Q` closes it.
 - Open that view over the SSH connection the list already uses, and without starting Python, so it no longer waits for a new login. A `ControlPath` in your SSH config is respected.
 - Show state changes on saved machines when Herdr reports them instead of at the next one-second read.
