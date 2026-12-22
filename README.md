@@ -78,7 +78,7 @@ The picker uses the keys of Herdr's Goto picker and adds finished, machine, and 
 | `s` | Toggle the attention and recent order |
 | `/` | Search; every space-separated word must match the name, machine, workspace, tab, recap, title, working directory, project, or state |
 | `r` | Refresh now |
-| `Enter` | Focus the selected agent and close the picker; an agent on another machine opens in the popup |
+| `Enter` | Focus the selected agent and close the picker; for an agent on another machine, then select that machine in the sidebar |
 | `Esc` | Clear the search while searching; otherwise close the picker (`q` also closes) |
 
 With a Korean input method active, the 2-set jamo for these keys (`ㅓ`, `ㅏ`, `ㅠ`, `ㅈ`, `ㅑ`, `ㅇ`, `ㄷ`, `ㅁ`, `ㅡ`, `ㅔ`, `ㅌ`, `ㄴ`, `ㄱ`, `ㅂ`, `ㅎ`) work the same way outside search.
@@ -107,13 +107,7 @@ When `herdr machine list` has enabled machines, the picker also lists their agen
 
 `state_change_seq` is a per-server counter, so agents on different machines are never compared by it. Within a state group the local agents come first, then each saved machine in `herdr machine list` order.
 
-Enter on a remote agent moves that server's focus to the pane, then opens the agent's terminal inside the popup through `ssh` and `herdr agent attach`, so you can read it and type right away. `Ctrl+B` `Q` closes the view and the popup; the agent keeps running. Press `Ctrl+B` twice to send one `Ctrl+B` to the agent.
-
-- The client keeps its selected machine: Herdr 0.9.5 has no API for switching it. Because the remote focus has moved too, selecting the machine in the sidebar shows the same agent full size.
-- While the view is open, the agent's terminal is resized to the popup, and it goes back when the view closes. If another direct attach holds the terminal, this one takes it over.
-- The view reuses the SSH connection the list is read over, so it opens without a new login. The connection's control socket lives in a private directory under `$XDG_RUNTIME_DIR` or the temporary directory; if your SSH config sets a `ControlPath` for the machine, that one is used instead. Without a usable connection the view logs in by itself.
-- If the connection fails or the agent exits, the popup shows the reason and waits for `Enter`.
-- The footer shows that it is focusing; `Esc` closes the picker without waiting, but the remote focus may already have happened.
+Enter on a remote agent moves that server's focus to the pane and closes the picker. Herdr 0.9.5 has no API for switching the client's selected machine, so the picker shows a toast naming the machine; select it in the sidebar to go to the focused agent. The footer shows that it is focusing; `Esc` closes the picker without waiting, but the remote focus may already have happened.
 
 ## Development
 

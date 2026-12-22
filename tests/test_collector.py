@@ -139,31 +139,12 @@ else:
 """
 
 SSH = """
-import json, os, shlex, sys
-args = sys.argv[1:]
-if args[0] == '-G':
-    assert args == ['-G', '--', 'saved-host']
-    with open(os.environ['SSH_CONFIG_LOG'], 'a') as log:
-        log.write('saved-host\\n')
-    if 'FAKE_SSH_CONFIG_FAIL' in os.environ:
-        sys.exit('could not read config')
-    if 'FAKE_SSH_CONTROL_PATH' in os.environ:
-        print('controlpath', os.environ['FAKE_SSH_CONTROL_PATH'])
-    print('controlpersist', os.environ.get('FAKE_SSH_CONTROL_PERSIST', 'no'))
-    sys.exit()
+import os, shlex, sys
 expected = ['-T', '-oBatchMode=yes', '-oConnectTimeout=10', '-oStrictHostKeyChecking=yes',
             '-oClearAllForwardings=yes', '-oForwardAgent=no', '-oForwardX11=no',
-            '-oServerAliveInterval=5', '-oServerAliveCountMax=3']
-assert args[:len(expected)] == expected
-suffix = args.index('--')
-assert args[suffix:-1] == ['--', 'saved-host', 'python3', '-c']
-options = args[len(expected):suffix]
-assert options in ([], ['-oControlPersist=1']) or (
-    len(options) == 3 and options[0] == '-oControlMaster=auto'
-    and options[1].startswith('-oControlPath=') and options[2] == '-oControlPersist=1'
-)
-with open(os.environ['SSH_ARGS_LOG'], 'a') as log:
-    log.write(json.dumps(options) + '\\n')
+            '-oServerAliveInterval=5', '-oServerAliveCountMax=3',
+            '--', 'saved-host', 'python3', '-c']
+assert sys.argv[1:-1] == expected
 if 'FAKE_SSH_FAIL' in os.environ:
     sys.exit('could not connect')
 os.environ.pop('HERDR_SOCKET_PATH', None)
@@ -201,17 +182,14 @@ class CollectorTest(unittest.TestCase):
             "HERDR_SOCKET_PATH": str(self.root / "missing.sock"),
             "PATH": str(self.root.resolve()) + os.pathsep + os.environ.get("PATH", ""),
             "SSH_LOG": str(self.root / "ssh.log"),
-            "SSH_ARGS_LOG": str(self.root / "ssh-args.log"),
-            "SSH_CONFIG_LOG": str(self.root / "ssh-config.log"),
             "CLI_LOG": str(self.root / "cli.log"),
-            "XDG_RUNTIME_DIR": str(self.root.resolve()),
         })
         env.start()
         self.addCleanup(env.stop)
         timings = patch.multiple(ap, LOCAL_REFRESH_SECONDS=60, RELAY_REFRESH_SECONDS=60,
                                  REMOTE_REFRESH_SECONDS=61, FAILED_REFRESH_SECONDS=62,
                                  LOCAL_MIN_REFRESH_SECONDS=0, LOCAL_FAST_WINDOW_SECONDS=0,
-                                 LATE_REPLY_SECONDS=60, RELAY_CONTROL_PATH_BYTES=4096)
+                                 LATE_REPLY_SECONDS=60)
         timings.start()
         self.addCleanup(timings.stop)
 
@@ -367,54 +345,6 @@ class CollectorTest(unittest.TestCase):
         self.assertEqual(collector.relays[1].request("session.snapshot", {}, start=True)["unchanged"], True)
         self.assertEqual(len(Path(os.environ["SSH_LOG"]).read_text().splitlines()), 1)
 
-    def test_relay_creates_a_private_control_path(self):
-        server = self.server()
-        os.environ["FAKE_REMOTE_SOCKET"] = server.server_address
-        relay = self.collector(REMOTE).relays[1]
-        self.assertIn("result", relay.request("session.snapshot", {}, start=True))
-        path = Path(relay.control)
-        self.assertEqual(path.parent, self.root.resolve() / f"herdr-picker-{os.getuid()}")
-        self.assertEqual(path.name, f"{os.getpid()}-{REMOTE.index}-1")
-        self.assertEqual(path.parent.stat().st_mode & 0o777, 0o700)
-        options = json.loads(Path(os.environ["SSH_ARGS_LOG"]).read_text())
-        self.assertEqual(options, ["-oControlMaster=auto", f"-oControlPath={path}", "-oControlPersist=1"])
-        relay.close()
-        self.assertEqual(relay.control, "")
-
-    def test_relay_preserves_a_user_control_path(self):
-        server = self.server()
-        os.environ["FAKE_REMOTE_SOCKET"] = server.server_address
-        os.environ["FAKE_SSH_CONTROL_PATH"] = "/user/control/%C"
-        log = Path(os.environ["SSH_ARGS_LOG"])
-        for persist, expected in (("no", ["-oControlPersist=1"]), ("yes", []), ("30", [])):
-            with self.subTest(persist=persist), patch.dict(os.environ, {"FAKE_SSH_CONTROL_PERSIST": persist}):
-                relay = self.collector(REMOTE).relays[1]
-                self.assertIn("result", relay.request("session.snapshot", {}, start=True))
-                self.assertEqual(json.loads(log.read_text().splitlines()[-1]), expected)
-                self.assertEqual(relay.control, "")
-                relay.close()
-
-    def test_relay_does_not_share_a_too_long_control_path(self):
-        server = self.server()
-        os.environ["FAKE_REMOTE_SOCKET"] = server.server_address
-        runtime = self.root.resolve() / ("r" * 90)
-        runtime.mkdir()
-        os.environ["XDG_RUNTIME_DIR"] = str(runtime)
-        with patch.object(ap, "RELAY_CONTROL_PATH_BYTES", 86):
-            relay = self.collector(REMOTE).relays[1]
-            self.assertIn("result", relay.request("session.snapshot", {}, start=True))
-            self.assertEqual(json.loads(Path(os.environ["SSH_ARGS_LOG"]).read_text()), [])
-            self.assertEqual(relay.control, "")
-
-    def test_ssh_config_failure_does_not_disable_the_relay(self):
-        server = self.server()
-        os.environ["FAKE_REMOTE_SOCKET"] = server.server_address
-        os.environ["FAKE_SSH_CONFIG_FAIL"] = "1"
-        relay = self.collector(REMOTE).relays[1]
-        self.assertIn("result", relay.request("session.snapshot", {}, start=True))
-        self.assertEqual(json.loads(Path(os.environ["SSH_ARGS_LOG"]).read_text()), [])
-        self.assertEqual(relay.control, "")
-
     def test_dead_relay_falls_back_and_reconnects(self):
         server = self.server(hold_subscription=True)
         os.environ["FAKE_REMOTE_SOCKET"] = server.server_address
@@ -424,19 +354,15 @@ class CollectorTest(unittest.TestCase):
             self.assertEqual(self.take(collector.published), (1, 1, None))
             self.take(server.subscriptions)
             relay = collector.relays[1]
-            process, control = relay.process, relay.control
+            process = relay.process
             os.kill(process.pid, signal.SIGKILL)
             process.wait(timeout=WAIT)
             self.assertEqual(self.take(collector.published), (1, 2, None))
             self.assertEqual(collector.snapshot()[1][0].name, "cli-remote")
-            self.assertEqual(relay.control, "")
             collector.refresh()
             self.assertEqual(self.take(collector.published), (1, 3, None))
             self.assertEqual(collector.snapshot()[1][0].name, "agent")
             self.assertEqual(len(Path(os.environ["SSH_LOG"]).read_text().splitlines()), 2)
-            self.assertEqual(Path(os.environ["SSH_CONFIG_LOG"]).read_text().splitlines(), ["saved-host"])
-            self.assertNotEqual(relay.control, control)
-            self.assertEqual(Path(relay.control).name, f"{os.getpid()}-{REMOTE.index}-2")
             collector.close()
 
     def test_remote_status_event_refreshes_and_resubscribes_before_the_poll_deadline(self):
@@ -476,7 +402,7 @@ class CollectorTest(unittest.TestCase):
             self.assertTrue(server.subscriptions.empty())
             collector.close()
 
-    def test_relay_focus_interrupts_a_held_poll_and_returns_herdr_error_or_success(self):
+    def test_relay_focus_interrupts_a_held_poll_and_only_success_shows_toast(self):
         server = self.server(hold_subscription=True)
         os.environ["FAKE_REMOTE_SOCKET"] = server.server_address
         with patch.object(ap, "RELAY_REFRESH_SECONDS", 10):
@@ -493,9 +419,12 @@ class CollectorTest(unittest.TestCase):
             self.assertEqual(self.take(result), server.focus_error)
             request = self.take(server.calls)
             self.assertEqual((request["method"], request["params"]), ("agent.focus", {"target": "w1:p1"}))
+            log = Path(os.environ["CLI_LOG"])
+            self.assertFalse(log.exists())
             server.focus_error = None
             self.assertIsNone(collector.focus(agent))
             self.assertEqual(self.take(server.calls)["method"], "agent.focus")
+            self.assertEqual(json.loads(log.read_text())[:3], ["notification", "show", "remote: agent"])
             collector.close()
 
     def test_refresh_interrupts_a_held_remote_poll(self):

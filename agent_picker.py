@@ -50,7 +50,6 @@ LATE_REPLY_SECONDS = 0.005
 RELAY_REFRESH_SECONDS = 1.0
 RELAY_RETRY_SECONDS = 15.0
 RELAY_IDLE_SECONDS = 30 * 60.0
-RELAY_CONTROL_PATH_BYTES = 103 - 17  # macOS's socket limit, less ssh's temporary suffix
 REMOTE_REFRESH_SECONDS = 5.0
 FAILED_REFRESH_SECONDS = 15.0
 LOCAL_TIMEOUT_SECONDS = 5.0
@@ -692,73 +691,23 @@ class _Relay:
         self.lock = threading.Lock()
         self.write_lock = threading.Condition(threading.Lock())
         self.process = None
-        self.control = ""
-        self.config = None
-        self.config_read = False
-        self.spawns = 0
         self.nudged = False
         self.foreground = 0
         self.sequence = 0
         self.retry_at = 0.0
 
-    def _control_path(self) -> str:
-        import stat
-
-        runtime = os.environ.get("XDG_RUNTIME_DIR")
-        if not runtime:
-            import tempfile
-
-            try:
-                runtime = tempfile.gettempdir()
-            except OSError:
-                return ""
-        uid = os.getuid()
-        directory = os.path.join(runtime, f"herdr-picker-{uid}")
-        path = os.path.join(directory, f"{os.getpid()}-{self.endpoint.index}-{self.spawns}")
-        if "%" in path or len(os.fsencode(path)) > RELAY_CONTROL_PATH_BYTES:
-            return ""
-        try:
-            try:
-                os.mkdir(directory, 0o700)
-            except FileExistsError:
-                pass
-            info = os.lstat(directory)
-        except OSError:
-            return ""
-        return path if stat.S_ISDIR(info.st_mode) and info.st_uid == uid and not info.st_mode & 0o077 else ""
-
     def _start(self) -> None:
         import shlex
 
-        if not self.config_read:
-            self.config_read = True
-            try:
-                output = self.collector._cli(["ssh", "-G", "--", self.endpoint.target], LOCAL_TIMEOUT_SECONDS)
-                settings = (line.split(None, 1) for line in output.splitlines())
-                self.config = dict(parts for parts in settings if len(parts) == 2)
-            except (OSError, RuntimeError, ValueError):
-                pass
-        self.spawns += 1
-        control = ""
-        options = []
-        if self.config is not None:
-            if self.config.get(b"controlpath", b"none") != b"none":
-                if self.config.get(b"controlpersist") == b"no":
-                    options = ["-oControlPersist=1"]
-            else:
-                control = self._control_path()
-                if control:
-                    options = ["-oControlMaster=auto", "-oControlPath=" + control, "-oControlPersist=1"]
         process = self.collector._spawn([
             "ssh", "-T", "-oBatchMode=yes", "-oConnectTimeout=10",
             "-oStrictHostKeyChecking=yes", "-oClearAllForwardings=yes",
             "-oForwardAgent=no", "-oForwardX11=no", "-oServerAliveInterval=5",
-            "-oServerAliveCountMax=3", *options, "--", self.endpoint.target,
+            "-oServerAliveCountMax=3", "--", self.endpoint.target,
             "python3", "-c", shlex.quote(RELAY_SOURCE),
         ], relay=True)
         with self.write_lock:
             self.process = process
-            self.control = control
 
     def _nudge_locked(self) -> None:
         if not self.nudged and self.process is not None:
@@ -856,7 +805,6 @@ class _Relay:
         with self.write_lock:
             process = self.process
             self.process = None
-            self.control = ""
             if process is not None:
                 process.stdin.close()
         if process is not None:
@@ -868,13 +816,6 @@ class _Relay:
     def close(self) -> None:
         with self.lock:
             self._close()
-
-
-# Login shells reached over SSH often lack the directories Herdr is installed in.
-ATTACH_SOURCE = (
-    'PATH="$PATH:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/home/linuxbrew/.linuxbrew/bin"; '
-    'exec herdr ${2:+--session "$2"} agent attach "$1" --takeover'
-)
 
 
 class Collector:
@@ -1349,7 +1290,7 @@ class Collector:
             next_fetch = time.monotonic() + delay
 
     def focus(self, agent: Agent) -> Optional[str]:
-        """Focus the pane on its own server."""
+        """Focus the pane, then tell the user which machine to select for a remote agent."""
         endpoint = agent.endpoint
         relay = self.relays.get(endpoint.index)
         response = relay.request("agent.focus", {"target": agent.pane_id}, foreground=True) if relay else None
@@ -1364,24 +1305,18 @@ class Collector:
                 )
             except (OSError, RuntimeError) as error:
                 return "focus timed out" if str(error) == "timed out" else str(error)
+        if endpoint.remote:
+            # Herdr has no API that switches the client to another machine.
+            try:
+                self._cli(
+                    [herdr_bin(), "notification", "show", "%s: %s" % (endpoint.label, agent.name),
+                     "--body", "Focused on %s. Select %s in the sidebar to go there."
+                     % (endpoint.label, endpoint.label), "--sound", "none"],
+                    LOCAL_TIMEOUT_SECONDS,
+                )
+            except (OSError, RuntimeError):
+                pass  # the focus itself succeeded; the toast is only a hint
         return None
-
-
-def attach_argv(pane_id: str, session: str, target: str, control: str = "") -> List[str]:
-    """Open a remote agent's terminal in this one; Herdr cannot switch the client to its machine."""
-    import shlex
-
-    argv = [
-        "ssh", "-t", "-e", "none", "-oBatchMode=yes", "-oConnectTimeout=10",
-        "-oStrictHostKeyChecking=yes", "-oClearAllForwardings=yes", "-oForwardAgent=no",
-        "-oForwardX11=no", "-oServerAliveInterval=5", "-oServerAliveCountMax=2",
-        "-oLogLevel=ERROR", "-oControlMaster=no",
-    ]
-    if control:
-        argv.extend(("-S", control))
-    argv.extend(("--", target, "sh", "-c", shlex.quote(ATTACH_SOURCE), "sh",
-                 shlex.quote(pane_id), shlex.quote(session)))
-    return argv
 
 
 def start_machine_list() -> Optional["subprocess.Popen"]:
@@ -1948,7 +1883,8 @@ def footer_text(picker: Picker, errors: Dict[int, str], loaded: set) -> str:
         return " type to search  Esc clear  Enter focus  ↑↓ move"
     selected = picker.rows[picker.position] if picker.rows else None
     if selected is not None and selected.endpoint.remote:
-        return " Enter opens it here from %s, Ctrl+B Q closes it  Esc close" % selected.endpoint.label
+        return " Enter focuses it on %s; then select %s in the sidebar  Esc close" % (
+            selected.endpoint.label, selected.endpoint.label)
     return " j/k move  Enter focus  r refresh  Esc close"
 
 
@@ -2023,7 +1959,6 @@ class Source:
     size: Optional[Tuple[int, int]] = None
     view: Optional[View] = None
     focused_project: Optional[str] = None
-    attach: Optional[Tuple[str, str]] = None  # SSH target, shell command
 
 
 class Wakeup:
@@ -2097,7 +2032,6 @@ def serve(window, current: bool, wakeup: Wakeup, process: Optional["subprocess.P
     source.view = view = load_view(state_dir)
     source.size = None
     source.focused_project = None
-    source.attach = None
     if current:
         view.machine = view.project = None
     picker = Picker(None, view, usage=load_usage(state_dir))
@@ -2208,14 +2142,6 @@ def serve(window, current: bool, wakeup: Wakeup, process: Optional["subprocess.P
                 focused, finished = picker.finish_focus()
                 if focused is not None:
                     source.focused_project = focused.project
-                    endpoint = focused.endpoint
-                    if endpoint.remote:
-                        import shlex
-
-                        relay = collector.relays.get(endpoint.index)
-                        control = str(relay.control) if relay is not None else ""
-                        source.attach = (endpoint.target, shlex.join(
-                            attach_argv(focused.pane_id, endpoint.session, endpoint.target, control)))
                     return 0
                 dirty = dirty or finished
 
@@ -2289,7 +2215,7 @@ def main(argv: Sequence[str]) -> int:
         process = start_machine_list()
         import locale
         locale.setlocale(locale.LC_ALL, "")
-        code = run(len(args) == 3, wakeup, process, source)
+        return run(len(args) == 3, wakeup, process, source)
     except curses.error:
         if not wakeup.stopping and not terminal_lost():
             raise
@@ -2302,12 +2228,6 @@ def main(argv: Sequence[str]) -> int:
         for sig, handler in handlers.items():
             signal.signal(sig, handler)
         wakeup.close()
-    if source.attach is not None:
-        script = os.path.join(os.path.dirname(__file__), "open.sh")
-        sys.stdout.flush()
-        sys.stderr.flush()
-        os.execv("/bin/sh", ["/bin/sh", script, "--attach", *source.attach])
-    return code
 
 
 if __name__ == "__main__":

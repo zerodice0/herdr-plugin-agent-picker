@@ -4,6 +4,8 @@ All notable changes to this project are documented here.
 
 ## [Unreleased]
 
+- Stop opening an agent on another machine inside the popup. Enter focuses it on its machine, closes the picker, and shows a toast naming the machine to select in the sidebar. The view inside the popup sent every key, including `Esc`, to the agent, so only `Ctrl+B` `Q` closed it.
+
 ## [0.4.1] - 2026-12-22
 
 - Replace the ready picker process of the previous version when `Keep agent picker ready` runs after an update. The old process kept running, so popups stayed on the slower path until the Herdr server restarted.
