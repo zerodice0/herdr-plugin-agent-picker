@@ -78,7 +78,7 @@ The picker uses the keys of Herdr's Goto picker and adds finished, machine, and 
 | `s` | Toggle the attention and recent order |
 | `/` | Search; every space-separated word must match the name, machine, workspace, tab, recap, title, working directory, project, or state |
 | `r` | Refresh now |
-| `Enter` | Focus the selected agent and close the picker; for an agent on another machine, then select that machine in the sidebar |
+| `Enter` | Focus the selected agent and close the picker; for an agent on another machine, see [Saved machines](#saved-machines) |
 | `Esc` | Clear the search while searching; otherwise close the picker (`q` also closes) |
 
 With a Korean input method active, the 2-set jamo for these keys (`ㅓ`, `ㅏ`, `ㅠ`, `ㅈ`, `ㅑ`, `ㅇ`, `ㄷ`, `ㅁ`, `ㅡ`, `ㅔ`, `ㅌ`, `ㄴ`, `ㄱ`, `ㅂ`, `ㅎ`) work the same way outside search.
@@ -107,7 +107,12 @@ When `herdr machine list` has enabled machines, the picker also lists their agen
 
 `state_change_seq` is a per-server counter, so agents on different machines are never compared by it. Within a state group the local agents come first, then each saved machine in `herdr machine list` order.
 
-Enter on a remote agent moves that server's focus to the pane and closes the picker. Herdr 0.9.5 has no API for switching the client's selected machine, so the picker shows a toast naming the machine; select it in the sidebar to go to the focused agent. The footer shows that it is focusing; `Esc` closes the picker without waiting, but the remote focus may already have happened.
+Enter on a remote agent moves that server's focus to the pane and closes the picker. What happens next depends on Herdr:
+
+- If the server the picker runs on and the client both support the `client.agent.focus` request, the client switches to that machine and shows the agent.
+- Herdr 0.9.5 does not have this request, so the picker shows a toast naming the machine; select it in the sidebar to go to the focused agent.
+
+The footer shows that it is focusing; `Esc` closes the picker without waiting, but the remote focus may already have happened.
 
 ## Development
 

@@ -418,7 +418,7 @@ class PickerKeysTest(unittest.TestCase):
     def test_remote_selection_footer_names_the_machine(self):
         picker = self.two_machine_picker()
         self.assertEqual(ap.machine_cell(picker.rows[0]), "@rogallyx")
-        self.assertIn("select rogallyx in the sidebar", ap.footer_text(picker, {}, {0, 1}))
+        self.assertIn("focuses it on rogallyx", ap.footer_text(picker, {}, {0, 1}))
         self.press(picker, "m")
         self.assertEqual(ap.machine_cell(picker.rows[0]), "winmini")
         self.assertNotIn("rogallyx", ap.footer_text(picker, {}, {0, 1}))

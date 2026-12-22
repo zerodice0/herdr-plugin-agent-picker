@@ -73,6 +73,11 @@ class Handler(socketserver.StreamRequestHandler):
                 response["result"] = {"type": "agent_list", "agents": server.data["agents"]}
             else:
                 response["error"] = {"message": server.list_error}
+        elif method == "client.agent.focus":
+            if server.switches:
+                response["result"] = {"type": "client_agent_focus"}
+            else:
+                response["error"] = {"code": "invalid_request", "message": "unknown variant"}
         elif server.focus_error is not None:
             response["error"] = {"message": server.focus_error}
         else:
@@ -94,6 +99,7 @@ class FakeServer(socketserver.ThreadingUnixStreamServer):
         self.subscriptions = queue.Queue()
         self.data = snapshot()
         self.focus_error = None
+        self.switches = False
         self.snapshot_gate = None
         self.snapshots = 0
         self.list_error = None
@@ -426,6 +432,40 @@ class CollectorTest(unittest.TestCase):
             self.assertEqual(self.take(server.calls)["method"], "agent.focus")
             self.assertEqual(json.loads(log.read_text())[:3], ["notification", "show", "remote: agent"])
             collector.close()
+
+    def test_remote_focus_moves_the_client_or_falls_back_to_a_toast(self):
+        remote, local = self.server("remote.sock"), self.server("local.sock")
+        os.environ["FAKE_REMOTE_SOCKET"] = remote.server_address
+        os.environ["HERDR_SOCKET_PATH"] = local.server_address
+        collector = self.collector(REMOTE)
+        agent = ap.agents_from_snapshot(snapshot(), REMOTE)[0]
+        log = Path(os.environ["CLI_LOG"])
+        collector.relays[1].request("session.snapshot", {}, start=True)
+        self.take(remote.calls)
+
+        local.switches = True
+        self.assertIsNone(collector.focus(agent))
+        self.assertEqual(self.take(remote.calls)["method"], "agent.focus")
+        request = self.take(local.calls)
+        self.assertEqual((request["method"], request["params"]), ("client.agent.focus", {
+            "pane_id": "w1:p1", "agent": "agent", "machine": "remote", "target": "saved-host"}))
+        self.assertTrue(local.calls.empty())
+        self.assertFalse(log.exists())
+
+        local.switches = False  # stock Herdr
+        self.assertIsNone(collector.focus(agent))
+        self.assertEqual(self.take(local.calls)["method"], "client.agent.focus")
+        self.assertEqual(len(log.read_text().splitlines()), 1)
+
+        remote.focus_error = "Pane is no longer available"
+        self.assertEqual(collector.focus(agent), remote.focus_error)
+        self.assertTrue(local.calls.empty())
+
+        remote.focus_error = None
+        local.switches = True
+        collector.pause()  # the popup closed while the focus was still running
+        self.assertIsNone(collector.focus(agent))
+        self.assertTrue(local.calls.empty())
 
     def test_refresh_interrupts_a_held_remote_poll(self):
         server = self.server(hold_subscription=True)

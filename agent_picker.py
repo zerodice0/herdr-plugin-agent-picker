@@ -1290,7 +1290,7 @@ class Collector:
             next_fetch = time.monotonic() + delay
 
     def focus(self, agent: Agent) -> Optional[str]:
-        """Focus the pane, then tell the user which machine to select for a remote agent."""
+        """Focus the pane, then move the client there or say which machine to select."""
         endpoint = agent.endpoint
         relay = self.relays.get(endpoint.index)
         response = relay.request("agent.focus", {"target": agent.pane_id}, foreground=True) if relay else None
@@ -1305,8 +1305,7 @@ class Collector:
                 )
             except (OSError, RuntimeError) as error:
                 return "focus timed out" if str(error) == "timed out" else str(error)
-        if endpoint.remote:
-            # Herdr has no API that switches the client to another machine.
+        if endpoint.remote and not self._switch_client(agent):
             try:
                 self._cli(
                     [herdr_bin(), "notification", "show", "%s: %s" % (endpoint.label, agent.name),
@@ -1317,6 +1316,33 @@ class Collector:
             except (OSError, RuntimeError):
                 pass  # the focus itself succeeded; the toast is only a hint
         return None
+
+    def _switch_client(self, agent: Agent) -> bool:
+        """Ask Herdr to show another machine's agent; stock 0.9.5 rejects the method."""
+        path = os.environ.get("HERDR_SOCKET_PATH")
+        with self.lock:
+            if not path or self.paused_at is not None:
+                return False  # a closed popup must not move the client later
+        endpoint = agent.endpoint
+        request = _request_bytes("picker-switch", "client.agent.focus", {
+            "pane_id": agent.pane_id, "agent": agent.name,
+            "machine": endpoint.label, "target": endpoint.target,
+        })
+        try:
+            conn = self._socket()
+        except (OSError, RuntimeError):
+            return False
+        try:
+            # Sent once: _local_request repeats a request whose reply is late.
+            conn.settimeout(LOCAL_TIMEOUT_SECONDS)
+            conn.connect(path)
+            conn.sendall(request)
+            with conn.makefile("rb") as stream:
+                return "result" in json.loads(stream.readline())
+        except (OSError, ValueError):
+            return False
+        finally:
+            self._close_socket(conn)
 
 
 def start_machine_list() -> Optional["subprocess.Popen"]:
@@ -1883,8 +1909,7 @@ def footer_text(picker: Picker, errors: Dict[int, str], loaded: set) -> str:
         return " type to search  Esc clear  Enter focus  ↑↓ move"
     selected = picker.rows[picker.position] if picker.rows else None
     if selected is not None and selected.endpoint.remote:
-        return " Enter focuses it on %s; then select %s in the sidebar  Esc close" % (
-            selected.endpoint.label, selected.endpoint.label)
+        return " Enter focuses it on %s  Esc close" % selected.endpoint.label
     return " j/k move  Enter focus  r refresh  Esc close"
 
 
