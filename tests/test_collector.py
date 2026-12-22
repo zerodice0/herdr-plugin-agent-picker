@@ -452,6 +452,10 @@ class CollectorTest(unittest.TestCase):
         self.assertTrue(local.calls.empty())
         self.assertFalse(log.exists())
 
+        decomposed = "\u1112\u1161\u11ab"  # Herdr compares names without normalizing them
+        self.assertIsNone(collector.focus(ap.agents_from_snapshot(snapshot(decomposed), REMOTE)[0]))
+        self.assertEqual(self.take(local.calls)["params"]["agent"], decomposed)
+
         local.switches = False  # stock Herdr
         self.assertIsNone(collector.focus(agent))
         self.assertEqual(self.take(local.calls)["method"], "client.agent.focus")

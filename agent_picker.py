@@ -216,6 +216,7 @@ class Agent:
     title: str
     cwd: str
     project: str
+    raw_name: str = ""  # Herdr's own spelling, kept only when NFC changed it
     _haystack: str = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -259,18 +260,21 @@ def agents_from_snapshot(snapshot: dict, endpoint: Endpoint) -> List[Agent]:
         tokens = item.get("tokens") or {}
         workspace_id = item.get("workspace_id") or pane_id.split(":", 1)[0]
         workspace = workspaces.get(workspace_id) or {}
+        raw_name = item.get("display_agent") or item.get("name") or item.get("agent") or pane_id
+        name = nfc(raw_name)
         agents.append(Agent(
             endpoint=endpoint,
             pane_id=nfc(pane_id),
             status=nfc(item.get("agent_status") or "unknown"),
             seq=int(item.get("state_change_seq") or 0),
-            name=nfc(item.get("display_agent") or item.get("name") or item.get("agent") or pane_id),
+            name=name,
             workspace=nfc(workspace.get("label") or workspace_id),
             tab=nfc(tabs.get(item.get("tab_id"), item.get("tab_id") or "")),
             recap=nfc(str(tokens.get("recap") or "")),
             title=nfc(item.get("terminal_title_stripped") or item.get("terminal_title") or ""),
             cwd=nfc(item.get("cwd") or ""),
             project=nfc(project_of(workspace, workspace_id)),
+            raw_name="" if raw_name == name else raw_name,
         ))
     return agents
 
@@ -1325,7 +1329,7 @@ class Collector:
                 return False  # a closed popup must not move the client later
         endpoint = agent.endpoint
         request = _request_bytes("picker-switch", "client.agent.focus", {
-            "pane_id": agent.pane_id, "agent": agent.name,
+            "pane_id": agent.pane_id, "agent": agent.raw_name or agent.name,
             "machine": endpoint.label, "target": endpoint.target,
         })
         try:
