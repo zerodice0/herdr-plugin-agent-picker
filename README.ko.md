@@ -22,7 +22,7 @@ Goto는 workspace → tab → pane 트리 순서로 행을 고정해 보여 줍�
 피커를 실행할 모든 Herdr 서버에 GitHub 릴리스를 설치합니다. 플러그인 action은 클라이언트가 선택한 장비의 서버에서 실행됩니다.
 
 ```sh
-herdr plugin install zerodice0/herdr-plugin-agent-picker --ref v0.4.2
+herdr plugin install zerodice0/herdr-plugin-agent-picker --ref v0.4.3
 ```
 
 로컬에서 개발할 때는 이 체크아웃을 link합니다.

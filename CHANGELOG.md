@@ -4,6 +4,8 @@ All notable changes to this project are documented here.
 
 ## [Unreleased]
 
+## [0.4.3] - 2026-12-23
+
 - Go straight to an agent on another machine when Herdr supports the `client.agent.focus` request. Herdr 0.9.5 does not, so there the picker still shows a toast naming the machine to select in the sidebar.
 
 ## [0.4.2] - 2026-12-23
