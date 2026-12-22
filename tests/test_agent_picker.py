@@ -4,7 +4,9 @@ import sys
 import tempfile
 import threading
 import unittest
+from dataclasses import replace
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -291,6 +293,57 @@ class PickerKeysTest(unittest.TestCase):
         self.assertEqual(collector.focused, [target])
         self.assertEqual(picker.finish_focus(), (target, True))
 
+    def test_unconfirmed_enter_uses_the_displayed_confirmation(self):
+        picker = self.two_machine_picker(ap.View(status="done"))
+        collector = picker.collector
+        collector.release_focus.set()
+        collector.loaded.remove(REMOTE.index)
+        picker.update()
+        target = picker.rows[0]
+        self.assertIn("rogallyx: loading", ap.footer_text(picker, picker.errors, picker.loaded))
+
+        collector.loaded.add(REMOTE.index)  # A reply arrived, but it has not been drawn yet.
+        self.assertIsNone(self.press(picker, "\n"))
+        self.assertIsNone(picker.focusing)
+        self.assertEqual(collector.focused, [])
+        self.assertEqual(ap.footer_text(picker, picker.errors, picker.loaded), " waiting for rogallyx")
+
+        self.assertTrue(picker.update())
+        self.press(picker, "\n")
+        self.assertTrue(collector.notified.wait(1))
+        self.assertEqual(picker.finish_focus(), (target, True))
+
+    def test_failed_endpoint_keeps_rows_but_does_not_focus(self):
+        picker = self.two_machine_picker(ap.View(status="done"))
+        collector = picker.collector
+        collector.release_focus.set()
+        collector.errors[REMOTE.index] = "disconnected"
+        picker.update()
+        self.assertIsNone(self.press(picker, "\n"))
+        self.assertIsNone(picker.focusing)
+        self.assertEqual(collector.focused, [])
+        self.assertEqual(self.ids(picker), ["r-alc"])
+        self.assertIn("rogallyx: disconnected", ap.footer_text(picker, picker.errors, picker.loaded))
+
+    def test_live_reorder_keeps_first_row_until_movement_then_keeps_agent(self):
+        for move, expected in ((False, "idle"), (True, "done")):
+            with self.subTest(moved=move):
+                picker = self.picker()
+                collector = picker.collector
+                collector.loaded.clear()
+                picker.update()
+                if move:
+                    self.press(picker, "j")
+                collector.agents = [
+                    replace(a, status="blocked", seq=0) if a.pane_id == "idle" else a
+                    for a in collector.agents
+                ]
+                collector.loaded.add(LOCAL.index)
+                collector.version += 1
+                picker.update()
+                self.assertEqual(picker.rows[0].pane_id, "idle")
+                self.assertEqual(picker.selected, (LOCAL.index, expected))
+
     def test_focus_failure_allows_retry_and_shows_error(self):
         picker = self.picker()
         collector = picker.collector
@@ -450,6 +503,223 @@ class LayoutTest(unittest.TestCase):
         self.assertTrue(picker.update())  # a successful empty response need not change the version
         ap.draw(window, picker, self.colors)
         self.assertTrue(any("no matching agents" in text for row, text in window.writes if row == 2))
+
+    def test_unconfirmed_rows_are_dim_in_all_columns_and_still_count(self):
+        class AttributeWindow(self.Window):
+            def addstr(self, row, col, text, attr):
+                super().addstr(row, col, text, attr)
+                self.writes[-1] = (row, text, attr)
+
+        target = agent("remote", "blocked", 1, REMOTE, recap="review", title="shell")
+        collector = PickerKeysTest.FakeCollector([target], (LOCAL, REMOTE))
+        collector.loaded = {LOCAL.index}
+        picker = ap.Picker(collector, ap.View())
+        picker.update()
+        window = AttributeWindow(8, 80)
+        ap.draw(window, picker, self.colors)
+        self.assertIn("1/1", window.writes[0][1])
+        self.assertIn("rogallyx: loading", window.writes[-1][1])
+        cells = [(text.strip(), attr) for row, text, attr in window.writes if row == 3]
+        self.assertEqual([text for text, _ in cells], ["!", "@rogallyx", "remote", "ws · 1", "review", "shell"])
+        self.assertTrue(all(attr & ap.curses.A_DIM and attr & ap.curses.A_REVERSE for _, attr in cells))
+
+        collector.loaded.add(REMOTE.index)
+        collector.errors[REMOTE.index] = "offline"
+        picker.update()
+        ap.draw(window, picker, self.colors)
+        self.assertIn("rogallyx: offline", window.writes[-1][1])
+        self.assertTrue(all(attr & ap.curses.A_DIM for row, _, attr in window.writes if row == 3))
+
+    def test_filtered_cached_rows_do_not_make_empty_body_say_loading(self):
+        target = agent("remote", "working", 1, REMOTE)
+        collector = PickerKeysTest.FakeCollector([target], (LOCAL, REMOTE))
+        collector.loaded = {LOCAL.index}
+        picker = ap.Picker(collector, ap.View(status="blocked"))
+        picker.update()
+        window = self.Window(8, 80)
+        ap.draw(window, picker, self.colors)
+        self.assertTrue(any("no matching agents" in text for row, text in window.writes if row == 2))
+        self.assertIn("rogallyx: loading", window.writes[-1][1])
+
+
+class PreviewStateTest(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        state = Path(directory.name)
+        environment = patch.dict(os.environ, {
+            "HERDR_PLUGIN_STATE_DIR": str(state),
+            "HERDR_SOCKET_PATH": "/run/user/42/herdr/other.sock",
+        })
+        environment.start()
+        self.addCleanup(environment.stop)
+        self.directory = state / "run" / "_run_user_42_herdr_other.sock"
+        self.local = agent("local", "blocked", 1, name="한글\udcff", title="live\x1b\0\n", cwd="/집/\udcff")
+        self.remote = agent("remote", "done", 2, REMOTE, project="다른 프로젝트")
+        self.collector = PickerKeysTest.FakeCollector([self.local, self.remote], (LOCAL, REMOTE))
+
+    def test_run_directory_is_scoped_to_socket(self):
+        self.assertEqual(Path(ap.run_dir()), self.directory)
+        with patch.dict(os.environ, {"HERDR_SOCKET_PATH": "/run/user/42/herdr/main.sock"}):
+            self.assertNotEqual(Path(ap.run_dir()), self.directory)
+        with patch.dict(os.environ, {"HERDR_SOCKET_PATH": ""}):
+            self.assertIsNone(ap.run_dir())
+
+    def test_list_preserves_agent_fields_and_is_private(self):
+        ap.save_list(self.collector, (40, 160))
+        path = self.directory / "list.json"
+        self.assertEqual(ap.load_list(), {"local": [self.local], REMOTE.key: [self.remote]})
+        self.assertEqual(json.loads(path.read_bytes())["size"], [40, 160])
+        self.assertEqual(self.directory.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+
+    def test_corrupt_or_foreign_list_is_absent(self):
+        self.directory.mkdir(parents=True)
+        path = self.directory / "list.json"
+        for data in (
+            b"{broken",
+            b'{"version": 99, "size": [40, 160], "machines": {}}',
+            b'{"version": 1, "size": [40, 160], "machines": {"local": [[0, "local", "", ""], [42]]}}',
+        ):
+            with self.subTest(data=data):
+                path.write_bytes(data)
+                self.assertEqual(ap.load_list(), {})
+                ap.store_frame(self.collector)
+                self.assertFalse((self.directory / "frame").exists())
+
+    def test_frame_has_single_line_with_positioned_rows_dividers_and_footer(self):
+        path = self.directory / "frame"
+        for height, width in ((40, 160), (8, 40)):
+            with self.subTest(height=height, width=width):
+                ap.save_list(self.collector, (height, width))
+                ap.store_frame(self.collector)
+                frame = path.read_bytes().decode("utf-8")
+                self.assertTrue(frame.startswith("\x1b[?1049h\x1b[?25l\x1b[?7l"))
+                self.assertTrue(frame.endswith("\x1b[0m\x1b[?7h\n"))
+                self.assertEqual(frame.count("\n"), 1)
+                self.assertNotIn("\0", frame)
+                self.assertRegex(frame, r"\x1b\[3;1H(?:\x1b\[[0-9;]+m)? ── winmini")
+                self.assertRegex(frame, r"\x1b\[4;14H(?:\x1b\[[0-9;]+m)?한글")
+                self.assertRegex(frame, r"\x1b\[5;1H(?:\x1b\[[0-9;]+m)? ── @rogallyx")
+                self.assertRegex(frame, r"\x1b\[6;14H(?:\x1b\[[0-9;]+m)?remote")
+                self.assertRegex(frame, rf"\x1b\[{height};1H(?:\x1b\[[0-9;]+m)? winmini: loading  rogallyx: loading")
+                self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        inode = path.stat().st_ino
+        ap.store_frame(self.collector)
+        self.assertEqual(path.stat().st_ino, inode)
+
+    def test_preset_finish_leaves_the_view_and_frame_size_unchanged(self):
+        source = ap.Source(self.collector, view=ap.View(project="saved"))
+        ap.finish(source, (40, 160), False)
+        path = self.directory / "frame"
+        inode = path.stat().st_ino
+        frame = path.read_bytes()
+        source.view.project = "preset"
+        self.collector.agents = [replace(self.remote, title="after preset")]
+        ap.finish(source, (8, 40), True)
+        self.assertEqual(ap.load_list()[REMOTE.key][0].title, "after preset")
+        self.assertEqual(ap.load_view(os.environ["HERDR_PLUGIN_STATE_DIR"]).project, "saved")
+        self.assertEqual(json.loads((self.directory / "list.json").read_bytes())["size"], [40, 160])
+        self.assertEqual(path.stat().st_ino, inode)
+        self.assertEqual(path.read_bytes(), frame)
+
+
+class ServeTest(unittest.TestCase):
+    class Collector(PickerKeysTest.FakeCollector):
+        def __init__(self, fd, endpoints, agents=()):
+            super().__init__(list(agents), endpoints)
+            self.fd = fd
+            self.calls = []
+
+        def resume(self):
+            self.calls.append("resume")
+            self.loaded.clear()
+
+        def pause(self):
+            self.calls.append("pause")
+
+        def close(self):
+            self.calls.append("close")
+
+        def seed(self, seeds):
+            self.calls.append("seed")
+            self.agents = [replace(a, endpoint=e) for e in self.endpoints for a in seeds.get(e.key, ())]
+            self.loaded.clear()
+
+        def start(self):
+            self.calls.append("start")
+
+        def drain(self):
+            pass
+
+        def fileno(self):
+            return self.fd
+
+        def touch(self):
+            self.calls.append("touch")
+
+    class Window(LayoutTest.Window):
+        def __init__(self):
+            super().__init__(8, 40)
+            self.keys = iter(())
+            self.frames = []
+            self.full_repaint = False
+
+        def get_wch(self):
+            try:
+                return next(self.keys)
+            except StopIteration:
+                raise ap.curses.error from None
+
+        def keypad(self, enabled):
+            pass
+
+        def timeout(self, ms):
+            pass
+
+        def clearok(self, full_repaint):
+            self.full_repaint = full_repaint
+
+        def refresh(self):
+            self.frames.append(self.writes)
+
+    def test_new_machine_list_replaces_the_collector_after_the_first_frame(self):
+        previous_name, next_name = "old-machine", "new-machine"
+        first_endpoint = replace(REMOTE, label=previous_name)
+        next_endpoint = replace(REMOTE, label=next_name)
+        old = self.Collector(20, [LOCAL, first_endpoint], [agent("old-row", "done", 1, first_endpoint)])
+        new = self.Collector(21, [LOCAL, next_endpoint])
+        source = ap.Source(old)
+        window = self.Window()
+        wakeup = ap.Wakeup(poll_size=True)
+        self.addCleanup(wakeup.close)
+
+        def wait(watchers, writes, errors, timeout):
+            self.assertLessEqual(timeout, 0.2)
+            if source.collector is new:
+                window.keys = iter(("q",))
+                return [0], [], []
+            self.assertEqual(timeout, 0)
+            return [], [], []
+
+        with patch.object(wakeup, "background", return_value=[(new.endpoints, None)]), \
+             patch.object(ap, "Collector", return_value=new) as create, \
+             patch.object(ap, "terminal_size", return_value=(8, 40)), \
+             patch.object(ap, "load_view", return_value=ap.View()), \
+             patch.object(ap, "load_usage", return_value={}), \
+             patch.object(ap, "init_colors", return_value=LayoutTest.colors), \
+             patch.object(ap.curses, "curs_set"), patch.object(ap.curses, "flushinp"), \
+             patch.object(ap.select, "select", side_effect=wait):
+            self.assertEqual(ap.serve(window, False, wakeup, None, source), 0)
+        create.assert_called_once_with([LOCAL, next_endpoint])
+        self.assertTrue(window.full_repaint)
+        self.assertIn(previous_name, "".join(text for _, text in window.frames[0]))
+        self.assertIn(next_name, "".join(text for _, text in window.frames[-1]))
+        self.assertEqual(old.calls, ["resume", "close"])
+        self.assertEqual(new.calls, ["seed", "start", "touch", "pause"])
+        self.assertEqual(new.agents[0].endpoint, next_endpoint)
+        self.assertIs(source.collector, new)
+        self.assertEqual(source.size, (8, 40))
 
 
 class FitTest(unittest.TestCase):

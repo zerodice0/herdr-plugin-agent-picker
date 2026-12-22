@@ -4,8 +4,10 @@ All notable changes to this project are documented here.
 
 ## [Unreleased]
 
-- Open with the agents already listed instead of showing `loading…` for a fifth of a second, show local state changes within about a tenth of a second, and use less CPU while the popup stays open.
-- Read saved machines every second over one SSH connection per popup, and focus remote agents over it. Machines without `python3` or with a named session keep using `herdr --machine`.
+- Open with the last known list of every machine, dimmed until each machine has answered, instead of showing `loading…`. Enter does nothing on a dimmed row.
+- Keep one picker process ready per Herdr server through a startup hook, so the live list follows within milliseconds. After an install or update, restart the Herdr server or run the new `Keep agent picker ready` action once.
+- Show local state changes almost at once while the popup is in use.
+- Read saved machines every second over one SSH connection that stays open between popups, and focus remote agents over it. Machines without `python3` or with a named session keep using `herdr --machine`.
 - Focus the agent that was selected on screen when Enter was pressed, even if it leaves the filtered list at that moment; this could focus another agent or crash the picker.
 - Keep the cursor in place when the selected agent disappears from the list.
 - Show that a focus is in progress and let `Esc` close the picker meanwhile.

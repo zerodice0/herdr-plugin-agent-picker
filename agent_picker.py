@@ -11,7 +11,7 @@ import sys
 import threading
 import time
 import unicodedata
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from typing import TYPE_CHECKING, Dict, List, Optional, Sequence, Tuple
 
@@ -37,12 +37,19 @@ HANGUL_KEYS = {
 
 VIEW_FILE = "view.json"
 USAGE_FILE = "usage.json"
+LIST_FILE = "list.json"
+LIST_VERSION = 1
 
 LOCAL_REFRESH_SECONDS = 1.0
 LOCAL_MIN_REFRESH_SECONDS = 0.05
+LOCAL_FAST_REFRESH_SECONDS = 0.005
+LOCAL_FAST_WINDOW_SECONDS = 30.0
+LOCAL_PAUSED_REFRESH_SECONDS = 1.0
 LOCAL_SUBSCRIBE_RETRY_SECONDS = 5.0
+LATE_REPLY_SECONDS = 0.005
 RELAY_REFRESH_SECONDS = 1.0
 RELAY_RETRY_SECONDS = 15.0
+RELAY_IDLE_SECONDS = 30 * 60.0
 REMOTE_REFRESH_SECONDS = 5.0
 FAILED_REFRESH_SECONDS = 15.0
 LOCAL_TIMEOUT_SECONDS = 5.0
@@ -66,17 +73,18 @@ keys = ("workspaces", "tabs", "agents", "focused_workspace_id")
 previous = None
 for line in sys.stdin.buffer:
     request = json.loads(line)
+    force = request.pop("force", False)
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
             conn.settimeout(5)
             conn.connect(path)
-            conn.sendall(line)
+            conn.sendall(json.dumps(request).encode() + b"\n" if force else line)
             with conn.makefile("rb") as replies:
                 response = json.loads(replies.readline())
         if request["method"] == "session.snapshot" and "result" in response:
             source = response["result"]["snapshot"]
             snapshot = {key: source[key] for key in keys if key in source}
-            if snapshot == previous:
+            if not force and snapshot == previous:
                 response = {"unchanged": True}
             else:
                 previous = snapshot
@@ -229,23 +237,21 @@ def read_state(state_dir: Optional[str], name: str) -> dict:
     try:
         with open(os.path.join(state_dir, name), encoding="utf-8") as handle:
             data = json.load(handle)
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return {}
     return data if isinstance(data, dict) else {}
 
 
-def write_state(state_dir: Optional[str], name: str, data: dict) -> None:
-    """Replace a state file atomically; failures never block the picker."""
-    if not state_dir:
-        return
+def replace_state(state_dir: str, name: str, data: bytes) -> None:
+    """Replace a private state file atomically; failures never block the picker."""
     from tempfile import NamedTemporaryFile
 
     temp = None
     try:
-        os.makedirs(state_dir, exist_ok=True)
-        with NamedTemporaryFile(mode="w", encoding="utf-8", dir=state_dir, delete=False) as handle:
+        os.makedirs(state_dir, mode=0o700, exist_ok=True)
+        with NamedTemporaryFile(dir=state_dir, delete=False) as handle:
             temp = handle.name
-            json.dump(data, handle)  # Also preserve lone surrogates from Herdr labels.
+            handle.write(data)
         os.replace(temp, os.path.join(state_dir, name))
         temp = None
     except OSError:
@@ -256,6 +262,79 @@ def write_state(state_dir: Optional[str], name: str, data: dict) -> None:
                 os.unlink(temp)
             except OSError:
                 pass
+
+
+def write_state(state_dir: Optional[str], name: str, data: dict) -> None:
+    if state_dir:
+        # ASCII escaping preserves lone surrogates from Herdr labels.
+        replace_state(state_dir, name, json.dumps(data, separators=(",", ":")).encode("ascii"))
+
+
+def run_dir() -> Optional[str]:
+    state_dir = os.environ.get("HERDR_PLUGIN_STATE_DIR")
+    socket_path = os.environ.get("HERDR_SOCKET_PATH")
+    if state_dir and socket_path:
+        return os.path.join(state_dir, "run", socket_path.replace("/", "_"))
+    return None
+
+
+def by_machine(agents: Sequence[Agent]) -> Dict[str, List[Agent]]:
+    machines: Dict[str, List[Agent]] = {}
+    for agent in agents:
+        machines.setdefault(agent.endpoint.key, []).append(agent)
+    return machines
+
+
+def _read_list(
+    directory: Optional[str], *, size_only: bool = False
+) -> Tuple[Optional[Tuple[int, int]], Dict[str, List[Agent]]]:
+    data = read_state(directory, LIST_FILE)
+    version, machines, size = data.get("version"), data.get("machines"), data.get("size")
+    if type(version) is not int or version != LIST_VERSION or not isinstance(machines, dict):
+        return None, {}
+    if size is not None and (not isinstance(size, list) or len(size) != 2
+                             or not all(type(n) is int and n > 0 for n in size)):
+        return None, {}
+    result = {}
+    for key, value in machines.items():
+        if not key or not isinstance(value, list) or len(value) != 2:
+            return None, {}
+        meta, rows = value
+        if (not isinstance(meta, list) or len(meta) != 4 or type(meta[0]) is not int
+                or meta[0] < 0 or not all(isinstance(s, str) for s in meta[1:])
+                or not isinstance(rows, list) or not rows):
+            return None, {}
+        for row in rows:
+            if (not isinstance(row, list) or len(row) != 10 or type(row[2]) is not int
+                    or not all(isinstance(row[i], str) for i in (0, 1, 3, 4, 5, 6, 7, 8, 9))):
+                return None, {}
+        if not size_only:
+            index, label, target, session = meta
+            endpoint = Endpoint(index, label, None if key == "local" else key, target, session)
+            result[key] = [Agent(endpoint, *row) for row in rows]
+    return (size[0], size[1]) if size else None, result
+
+
+def load_list() -> Dict[str, List[Agent]]:
+    return _read_list(run_dir())[1]
+
+
+def save_list(collector: "Collector", size: Optional[Tuple[int, int]] = None) -> None:
+    state_dir = run_dir()
+    if not state_dir:
+        return
+    if size is None:
+        size, _ = _read_list(state_dir, size_only=True)
+    _, agents, _, _ = collector.snapshot()
+    machines = {}
+    for key, group in by_machine(agents).items():
+        endpoint = group[0].endpoint
+        machines[key] = [
+            [endpoint.index, endpoint.label, endpoint.target, endpoint.session],
+            [[a.pane_id, a.status, a.seq, a.name, a.workspace, a.tab, a.recap, a.title, a.cwd, a.project]
+             for a in group],
+        ]
+    write_state(state_dir, LIST_FILE, {"version": LIST_VERSION, "size": size, "machines": machines})
 
 
 def load_view(state_dir: Optional[str]) -> View:
@@ -453,8 +532,11 @@ def _cli_output(process: "subprocess.Popen", timeout: float, failure: str = "") 
     return stdout
 
 
-def _request_bytes(request_id: str, method: str, params: dict) -> bytes:
-    return json.dumps({"id": request_id, "method": method, "params": params}).encode() + b"\n"
+def _request_bytes(request_id: str, method: str, params: dict, *, force: bool = False) -> bytes:
+    request: Dict[str, object] = {"id": request_id, "method": method, "params": params}
+    if force:
+        request["force"] = True
+    return json.dumps(request).encode() + b"\n"
 
 
 def _api_error(response: dict, fallback: str) -> str:
@@ -471,12 +553,44 @@ def _snapshot_result(response: dict) -> dict:
     return snapshot
 
 
-def _socket_snapshot(conn: "socket.socket", path: str) -> dict:
-    conn.settimeout(LOCAL_TIMEOUT_SECONDS)
-    conn.connect(path)
-    conn.sendall(_request_bytes("picker", "session.snapshot", {}))
-    with conn.makefile("rb") as stream:
-        return _snapshot_result(json.loads(stream.readline()))
+_SNAPSHOT_REQUEST = _request_bytes("picker", "session.snapshot", {})
+_AGENT_LIST_REQUEST = _request_bytes("picker", "agent.list", {})
+_FETCH_ERRORS = (OSError, RuntimeError, ValueError, KeyError, TypeError)
+
+
+def _socket_request(path: str, request: bytes, open_socket, close_socket,
+                    stop: Optional[threading.Event] = None) -> bytes:
+    """Exchange one read-only request, racing extra connections against a late reply.
+
+    Herdr sleeps 100 ms when a new connection's request has not arrived at its
+    first read, so ask again after 5, 10, and 20 ms and use the first answer.
+    """
+    conns = []
+    ready = []
+    try:
+        for attempt in range(4):
+            conn = open_socket()
+            conns.append(conn)
+            conn.settimeout(LOCAL_TIMEOUT_SECONDS)
+            conn.connect(path)
+            if stop is not None and stop.is_set():
+                raise RuntimeError("picker closed")
+            conn.sendall(request)
+            timeout = LATE_REPLY_SECONDS * 2 ** attempt if attempt < 3 else LOCAL_TIMEOUT_SECONDS
+            ready = select.select(conns, [], [], timeout)[0]
+            if ready:
+                break
+        if not ready:
+            raise TimeoutError("timed out")
+        response = bytearray()
+        while True:
+            chunk = ready[0].recv(32768)
+            response.extend(chunk)
+            if not chunk or chunk.endswith(b"\n"):
+                return bytes(response)
+    finally:
+        for conn in conns:
+            close_socket(conn)
 
 
 class _Relay:
@@ -490,36 +604,41 @@ class _Relay:
         self.sequence = 0
         self.retry_at = 0.0
 
-    def request(self, method: str, params: dict, *, start: bool = False) -> Optional[dict]:
+    def request(self, method: str, params: dict, *, start: bool = False, force: bool = False,
+                reconnect: bool = False) -> Optional[dict]:
         with self.lock:
-            if self.process is None and (not start or time.monotonic() < self.retry_at):
+            if self.process is None and (not start or not reconnect and time.monotonic() < self.retry_at):
                 return None
-            try:
-                if self.process is None:
-                    import shlex
+            # A connection left idle may have died without a poll noticing.
+            attempts = 2 if reconnect and self.process is not None else 1
+            for _ in range(attempts):
+                try:
+                    if self.process is None:
+                        import shlex
 
-                    self.process = self.collector._spawn([
-                        "ssh", "-T", "-oBatchMode=yes", "-oConnectTimeout=10",
-                        "-oStrictHostKeyChecking=yes", "-oClearAllForwardings=yes",
-                        "-oForwardAgent=no", "-oForwardX11=no", "--", self.endpoint.target,
-                        "python3", "-c", shlex.quote(RELAY_SOURCE),
-                    ], relay=True)
-                response = self._exchange(method, params)
-                if "relay_error" in response:
-                    raise RuntimeError(response["relay_error"])
-                if start and not response.get("unchanged"):
-                    _snapshot_result(response)
-                return response
-            except (OSError, RuntimeError, ValueError, KeyError, TypeError):
-                self.retry_at = time.monotonic() + RELAY_RETRY_SECONDS
-                self._close()
-                return None
+                        self.process = self.collector._spawn([
+                            "ssh", "-T", "-oBatchMode=yes", "-oConnectTimeout=10",
+                            "-oStrictHostKeyChecking=yes", "-oClearAllForwardings=yes",
+                            "-oForwardAgent=no", "-oForwardX11=no", "-oServerAliveInterval=15",
+                            "-oServerAliveCountMax=2", "--", self.endpoint.target,
+                            "python3", "-c", shlex.quote(RELAY_SOURCE),
+                        ], relay=True)
+                    response = self._exchange(method, params, force)
+                    if "relay_error" in response:
+                        raise RuntimeError(response["relay_error"])
+                    if start and not response.get("unchanged"):
+                        _snapshot_result(response)
+                    return response
+                except _FETCH_ERRORS:
+                    self.retry_at = time.monotonic() + RELAY_RETRY_SECONDS
+                    self._close()
+            return None
 
-    def _exchange(self, method: str, params: dict) -> dict:
+    def _exchange(self, method: str, params: dict, force: bool) -> dict:
         process = self.process
         self.sequence += 1
         request_id = str(self.sequence)
-        process.stdin.write(_request_bytes(request_id, method, params))
+        process.stdin.write(_request_bytes(request_id, method, params, force=force))
         fd = process.stdout.fileno()
         deadline = time.monotonic() + REMOTE_TIMEOUT_SECONDS
         pending = bytearray()
@@ -566,9 +685,18 @@ class Collector:
         self.pipe_lock = threading.Lock()
         self.agents: Dict[int, List[Agent]] = {}
         self.errors: Dict[int, str] = {}
+        self.loaded: set = set()
         self.version = 0
         self.stop = threading.Event()
         self.wakes = {endpoint.index: threading.Event() for endpoint in self.endpoints}
+        self.local_wake = next((self.wakes[e.index] for e in self.endpoints if not e.remote), None)
+        self.local_event = 0  # 1 for status only, 2 for a full snapshot
+        self.generation = 0
+        self.paused_at: Optional[float] = None
+        self.refresh_serial = 0
+        self.fast_window = 0
+        self.fast_until = 0.0
+        self.threads: set = set()
         self.processes = set()
         self.sockets = set()
         self.relays = {
@@ -579,9 +707,36 @@ class Collector:
         os.set_blocking(self.reader, False)
         os.set_blocking(self.writer, False)
 
+    def seed(self, agents: Dict[str, List[Agent]]) -> None:
+        """Install unconfirmed rows before starting the collector."""
+        with self.lock:
+            for endpoint in self.endpoints:
+                if endpoint.key in agents:
+                    self.agents[endpoint.index] = [
+                        replace(agent, endpoint=endpoint) for agent in agents[endpoint.key]
+                    ]
+
     def start(self) -> None:
+        with self.lock:
+            self._extend_fast(time.monotonic())
         for endpoint in self.endpoints:
-            threading.Thread(target=self._poll, args=(endpoint,), daemon=True).start()
+            self._start_thread(self._poll_remote if endpoint.remote else self._poll_local, (endpoint,))
+
+    def _start_thread(self, target, args: tuple) -> bool:
+        def run() -> None:
+            try:
+                target(*args)
+            finally:
+                with self.lock:
+                    self.threads.discard(threading.current_thread())
+
+        with self.lock:
+            if self.stop.is_set():
+                return False
+            thread = threading.Thread(target=run, daemon=True)
+            self.threads.add(thread)
+            thread.start()
+            return True
 
     def fileno(self) -> int:
         return self.reader
@@ -604,9 +759,53 @@ class Collector:
                 except BlockingIOError:
                     pass
 
-    def refresh(self) -> None:
+    def _wake_all(self) -> None:
         for wake in self.wakes.values():
             wake.set()
+
+    def _extend_fast(self, now: float) -> None:
+        if now >= self.fast_until:
+            self.fast_window += 1
+            if self.local_wake is not None:
+                self.local_wake.set()
+        self.fast_until = now + LOCAL_FAST_WINDOW_SECONDS
+
+    def touch(self) -> None:
+        with self.lock:
+            if self.paused_at is None and not self.stop.is_set():
+                self._extend_fast(time.monotonic())
+
+    def refresh(self) -> None:
+        with self.lock:
+            if self.paused_at is None and not self.stop.is_set():
+                self._extend_fast(time.monotonic())
+                self.refresh_serial += 1
+                self._wake_all()
+
+    def pause(self) -> None:
+        with self.lock:
+            if self.paused_at is not None or self.stop.is_set():
+                return
+            self.paused_at = time.monotonic()
+            self.generation += 1
+            self._wake_all()
+
+    def resume(self) -> None:
+        with self.lock:
+            if self.paused_at is None or self.stop.is_set():
+                return
+            self.paused_at = None
+            self.generation += 1
+            self.fast_until = 0.0
+            self._extend_fast(time.monotonic())
+            changed = bool(self.loaded or self.errors)
+            if changed:
+                self.loaded.clear()
+                self.errors.clear()
+                self.version += 1
+            self._wake_all()
+        if changed:
+            self.notify()
 
     def close(self) -> None:
         with self.lock:
@@ -618,11 +817,14 @@ class Collector:
                 os.close(self.writer)
                 self.reader = self.writer = -1
             processes = tuple(self.processes)
+            threads = tuple(self.threads)
             for process in processes:
                 _kill_group(process)
             for conn in self.sockets:
                 self._interrupt(conn)
-        self.refresh()
+            self._wake_all()
+        for thread in threads:
+            thread.join()
         for relay in self.relays.values():
             relay.close()
         for process in processes:
@@ -631,7 +833,7 @@ class Collector:
     def snapshot(self) -> Tuple[int, List[Agent], Dict[int, str], set]:
         with self.lock:
             agents = [agent for items in self.agents.values() for agent in items]
-            return self.version, agents, dict(self.errors), set(self.agents)
+            return self.version, agents, dict(self.errors), set(self.loaded)
 
     def _spawn(self, argv: List[str], *, relay: bool = False) -> "subprocess.Popen":
         with self.lock:
@@ -693,47 +895,52 @@ class Collector:
                 if json.loads(stream.readline()).get("result", {}).get("type") != "subscription_started":
                     return
                 conn.settimeout(None)
-                for _ in stream:
-                    if cancel.is_set() or self.stop.is_set():
-                        return
-                    wake.set()
+                for line in stream:
+                    event = json.loads(line)
+                    event = event.get("result", event)
+                    event = event.get("event", event)
+                    kind = event if isinstance(event, str) else event.get("type")
+                    with self.lock:
+                        if cancel.is_set() or self.stop.is_set():
+                            return
+                        self.local_event = max(self.local_event, 1 if kind == "pane.agent_status_changed" else 2)
+                        wake.set()
         except (OSError, ValueError):
             pass  # ordinary polling still refreshes the same endpoint
         finally:
             self._close_socket(conn)
             finished.set()
 
-    def _fetch(self, endpoint: Endpoint) -> Tuple[Optional[dict], float]:
-        if not endpoint.remote:
-            path = os.environ.get("HERDR_SOCKET_PATH")
-            if path:
-                try:
-                    conn = self._socket()
-                    try:
-                        return _socket_snapshot(conn, path), LOCAL_REFRESH_SECONDS
-                    finally:
-                        self._close_socket(conn)
-                except (OSError, RuntimeError, ValueError, KeyError, TypeError):
-                    pass
-        else:
-            relay = self.relays.get(endpoint.index)
-            if relay is not None:
-                response = relay.request("session.snapshot", {}, start=True)
-                if response is not None:
-                    return (None if response.get("unchanged") else _snapshot_result(response),
-                            RELAY_REFRESH_SECONDS)
-        timeout = REMOTE_TIMEOUT_SECONDS if endpoint.remote else LOCAL_TIMEOUT_SECONDS
-        interval = REMOTE_REFRESH_SECONDS if endpoint.remote else LOCAL_REFRESH_SECONDS
-        output = self._cli([herdr_bin(), *machine_args(endpoint), "api", "snapshot"], timeout)
-        return _snapshot_result(json.loads(output)), interval
+    def _local_request(self, path: str, request: bytes) -> bytes:
+        return _socket_request(path, request, self._socket, self._close_socket, self.stop)
 
-    def _publish(self, index: int, agents: Optional[List[Agent]], error: Optional[str]) -> None:
+    def _cli_snapshot(self, endpoint: Endpoint) -> dict:
+        timeout = REMOTE_TIMEOUT_SECONDS if endpoint.remote else LOCAL_TIMEOUT_SECONDS
+        output = self._cli([herdr_bin(), *machine_args(endpoint), "api", "snapshot"], timeout)
+        return _snapshot_result(json.loads(output))
+
+    def _accepts(self, generation: int, initial: bool) -> bool:
+        # The first snapshot can finish into a pause, but not across a resume.
+        return not self.stop.is_set() and (
+            generation == self.generation
+            or (initial and self.paused_at is not None and generation + 1 == self.generation)
+        )
+
+    def _current(self, generation: int, initial: bool) -> bool:
         with self.lock:
-            if self.stop.is_set():
-                return
+            return self._accepts(generation, initial)
+
+    def _publish(self, index: int, agents: Optional[List[Agent]], error: Optional[str],
+                 generation: int, *, initial: bool = False) -> bool:
+        with self.lock:
+            if not self._accepts(generation, initial):
+                return False
             changed = error != self.errors.get(index)
             if error is None:
                 self.errors.pop(index, None)
+                if index not in self.loaded:
+                    self.loaded.add(index)
+                    changed = True
             else:
                 self.errors[index] = error
             if agents is not None and agents != self.agents.get(index):
@@ -743,52 +950,198 @@ class Collector:
                 self.version += 1
         if changed:
             self.notify()
+        return True
 
-    def _poll(self, endpoint: Endpoint) -> None:
-        wake = self.wakes[endpoint.index]
-        path = os.environ.get("HERDR_SOCKET_PATH") if not endpoint.remote else None
+    def _poll_local(self, endpoint: Endpoint) -> None:
+        index = endpoint.index
+        wake = self.wakes[index]
+        path = os.environ.get("HERDR_SOCKET_PATH")
         subscription = None
         watched = None
         retry_subscription = 0.0
-        while not self.stop.is_set():
-            wake.clear()
-            started = time.monotonic()
-            delay = LOCAL_REFRESH_SECONDS
+
+        def watch(agents: List[Agent], paused: bool) -> None:
+            nonlocal subscription, watched, retry_subscription
+            if not path:
+                return
+            panes = frozenset(agent.pane_id for agent in agents)
+            now = time.monotonic()
+            if panes == watched and (paused or now < retry_subscription
+                                     or subscription is not None and not subscription[2].is_set()):
+                return
+            if subscription is not None:
+                old_conn, cancel, _ = subscription
+                cancel.set()
+                self._interrupt(old_conn)
+            watched = panes
+            retry_subscription = now + LOCAL_SUBSCRIBE_RETRY_SECONDS
+            subscription = None
             try:
-                snapshot, delay = self._fetch(endpoint)
-                if snapshot is not None:
-                    agents = agents_from_snapshot(snapshot, endpoint)
-                    self._publish(endpoint.index, agents, None)
+                conn = self._socket()
+            except (OSError, RuntimeError):
+                return
+            cancel, finished = threading.Event(), threading.Event()
+            if self._start_thread(self._watch, (conn, path, panes, wake, cancel, finished)):
+                subscription = conn, cancel, finished
+            else:
+                self._close_socket(conn)
+
+        cached = None
+        workspace_ids = set()
+        previous = None
+        list_failed = -1
+        seen_generation = -1
+        seen_refresh = 0
+        next_snapshot = next_event = next_list = next_paused = 0.0
+        while True:
+            with self.lock:
+                if self.stop.is_set():
+                    return
+                wake.clear()
+                started = time.monotonic()
+                generation = self.generation
+                paused = self.paused_at is not None
+                refresh = self.refresh_serial
+                window = self.fast_window
+                fast = path and not paused and started < self.fast_until and window != list_failed
+                event = self.local_event
+                confirm = index not in self.loaded or index in self.errors
+                initial = seen_generation == -1
+                if paused:
+                    if initial:
+                        seen_generation = generation
+                    full_at = next_paused if initial or event else None
+                    initial_watch = self.agents.get(index, []) if watched is None and not initial else None
+                else:
+                    initial_watch = None
+                    if generation != seen_generation:
+                        seen_generation = generation
+                        next_list = 0.0
+                        if cached is None or not fast:
+                            next_snapshot = 0.0
+                    if refresh != seen_refresh:
+                        seen_refresh = refresh
+                        next_snapshot = 0.0
+                    full_at = next_snapshot
+                    if event == 2 or event and not fast:
+                        full_at = min(full_at, next_event)
+                full = full_at is not None and started >= full_at
+                if full or fast and event == 1:
+                    self.local_event = 0
+
+            if initial_watch is not None:
+                watch(initial_watch, paused)
+            if full:
+                if paused:
+                    next_paused = started + LOCAL_PAUSED_REFRESH_SECONDS
+                next_snapshot = started + LOCAL_REFRESH_SECONDS
+                next_event = started + LOCAL_MIN_REFRESH_SECONDS
+                try:
                     if path:
-                        panes = frozenset(agent.pane_id for agent in agents)
-                        if panes != watched or (
-                            time.monotonic() >= retry_subscription
-                            and (subscription is None or subscription[2].is_set())
-                        ):
-                            if subscription is not None:
-                                old_conn, cancel, _ = subscription
-                                cancel.set()
-                                self._interrupt(old_conn)
-                            watched = panes
-                            retry_subscription = time.monotonic() + LOCAL_SUBSCRIBE_RETRY_SECONDS
-                            subscription = None
-                            try:
-                                conn = self._socket()
-                            except OSError:
-                                pass
-                            else:
-                                cancel, finished = threading.Event(), threading.Event()
-                                subscription = conn, cancel, finished
-                                threading.Thread(
-                                    target=self._watch, args=(conn, path, panes, wake, cancel, finished),
-                                    daemon=True).start()
+                        try:
+                            snapshot = _snapshot_result(json.loads(self._local_request(path, _SNAPSHOT_REQUEST)))
+                        except _FETCH_ERRORS:
+                            if not self._current(generation, initial):
+                                continue
+                            list_failed = window
+                            snapshot = self._cli_snapshot(endpoint)
+                    else:
+                        snapshot = self._cli_snapshot(endpoint)
+                    agents = agents_from_snapshot(snapshot, endpoint)
+                except Exception as error:  # surfaced in the footer, polling continues
+                    self._publish(index, None, str(error) or type(error).__name__, generation, initial=initial)
+                    continue
+                if self._publish(index, agents, None, generation, initial=initial):
+                    if cached is None or cached.get("agents") != snapshot.get("agents"):
+                        previous = None
+                    cached = snapshot
+                    workspace_ids = {item.get("workspace_id") for item in snapshot.get("workspaces") or []}
+                    watch(agents, paused)
+            elif fast and started >= next_list:
+                next_list = started + LOCAL_FAST_REFRESH_SECONDS
+                try:
+                    raw = self._local_request(path, _AGENT_LIST_REQUEST)
+                    if raw == previous:
+                        if confirm:
+                            self._publish(index, None, None, generation)
+                        continue
+                    items = json.loads(raw)["result"]["agents"]
+                    known = [item for item in items if (item.get("workspace_id")
+                             or (item.get("pane_id") or "").partition(":")[0]) in workspace_ids]
+                    # Replace only the agent rows; workspace and tab metadata come from the full snapshot.
+                    updated = dict(cached, agents=known)
+                    agents = agents_from_snapshot(updated, endpoint)
+                except _FETCH_ERRORS:
+                    list_failed = window
+                    next_snapshot = 0.0
+                    continue
+                if self._publish(index, agents, None, generation):
+                    previous = raw
+                    cached = updated
+                    if len(known) != len(items):
+                        next_snapshot = 0.0
+                    watch(agents, paused)
+            else:
+                if fast:
+                    full_at = min(full_at, next_list)
+                wake.wait(None if full_at is None else max(0.0, full_at - time.monotonic()))
+
+    def _poll_remote(self, endpoint: Endpoint) -> None:
+        index = endpoint.index
+        wake = self.wakes[index]
+        relay = self.relays.get(index)
+        seen_generation = -1
+        seen_refresh = 0
+        next_fetch = 0.0
+        relay_synced = idle_closed = False
+        while True:
+            with self.lock:
+                if self.stop.is_set():
+                    return
+                wake.clear()
+                now = time.monotonic()
+                generation = self.generation
+                paused_at = self.paused_at
+                refresh = self.refresh_serial
+                fresh = generation != seen_generation
+                initial = seen_generation == -1
+                if paused_at is not None and not initial:
+                    deadline = paused_at + RELAY_IDLE_SECONDS if relay is not None and not idle_closed else None
+                else:
+                    deadline = now if fresh or refresh != seen_refresh else next_fetch
+            if deadline is None or now < deadline:
+                wake.wait(None if deadline is None else max(0.0, deadline - time.monotonic()))
+                continue
+            if paused_at is not None and not initial:
+                relay.close()
+                relay_synced = False
+                idle_closed = True
+                continue
+
+            seen_generation, seen_refresh = generation, refresh
+            idle_closed = False
+            delay = REMOTE_REFRESH_SECONDS
+            response = None
+            try:
+                if relay is not None:
+                    response = relay.request("session.snapshot", {}, start=True, force=not relay_synced,
+                                             reconnect=fresh and not initial)
+                if response is None:
+                    relay_synced = False
+                    if not self._current(generation, initial):
+                        continue
+                    agents = agents_from_snapshot(self._cli_snapshot(endpoint), endpoint)
+                else:
+                    delay = RELAY_REFRESH_SECONDS
+                    agents = None if response.get("unchanged") else agents_from_snapshot(
+                        _snapshot_result(response), endpoint)
+                accepted = self._publish(index, agents, None, generation, initial=initial)
+                relay_synced = response is not None and (accepted or agents is None and relay_synced)
             except Exception as error:  # surfaced in the footer, polling continues
-                self._publish(endpoint.index, None, str(error) or type(error).__name__)
-                if endpoint.remote:
-                    delay = FAILED_REFRESH_SECONDS
-            wake.wait(delay)
-            if not endpoint.remote and wake.is_set():
-                self.stop.wait(max(0.0, LOCAL_MIN_REFRESH_SECONDS - (time.monotonic() - started)))
+                relay_synced = False
+                delay = FAILED_REFRESH_SECONDS
+                self._publish(index, None, str(error) or type(error).__name__, generation, initial=initial)
+            next_fetch = time.monotonic() + delay
 
     def focus(self, agent: Agent) -> Optional[str]:
         """Focus the pane, then tell the user where to see a remote agent."""
@@ -855,8 +1208,9 @@ def current_project() -> Optional[str]:
         import socket
 
         try:
-            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
-                snapshot = _socket_snapshot(conn, path)
+            snapshot = _snapshot_result(json.loads(_socket_request(
+                path, _SNAPSHOT_REQUEST, lambda: socket.socket(socket.AF_UNIX, socket.SOCK_STREAM),
+                socket.socket.close)))
         except (OSError, RuntimeError, ValueError, KeyError, TypeError):
             pass
     if snapshot is None:
@@ -887,8 +1241,11 @@ class Picker:
         self.searching = False
         self.position = 0
         self.scroll = 0
+        self.moved = False
         self.message = ""
+        self.waiting: Optional[Endpoint] = None
         self.agents: List[Agent] = []
+        self.endpoints_with_rows: set = set()
         self.errors: Dict[int, str] = {}
         self.loaded: set = set()
         self.version = -1
@@ -907,42 +1264,58 @@ class Picker:
 
     def attach(self, collector: Collector, machine_error: Optional[str]) -> None:
         self.collector = collector
-        self.endpoints = collector.endpoints
-        self.machine_error = machine_error
+        self.version = -1
+        self.waiting = None
+        self.set_endpoints(collector.endpoints, machine_error)
+
+    def set_endpoints(self, endpoints: Sequence[Endpoint], error: Optional[str] = None,
+                      provisional: bool = False) -> None:
+        self.endpoints = endpoints
+        self.machine_error = error
         saved = self.view.machine
-        if machine_error is None and saved is not None:
-            if any(saved == endpoint.key for endpoint in self.endpoints):
-                self.machine_filter = saved
-            else:
-                self.message = " saved machine %s is not available" % saved
-                self.view.machine = None
+        self.machine_filter = saved if error is None else None
+        if (self.machine_filter is not None and not provisional
+                and not any(saved == endpoint.key for endpoint in endpoints)):
+            self.message = " saved machine %s is not available" % saved
+            self.machine_filter = self.view.machine = None
 
     def update(self) -> bool:
         """Adopt a collector frame only after draining pending keyboard input."""
         if self.collector is None:
             return False
         version, agents, errors, loaded = self.collector.snapshot()
-        changed = version != self.version or loaded != self.loaded
+        first = self.version < 0
+        changed = version != self.version or loaded != self.loaded or errors != self.errors
         self.version, self.errors, self.loaded = version, errors, loaded
-        if agents != self.agents:
-            self.agents = agents
-            self.compute_rows()
-            if self.mode == "projects":
-                self.refresh_projects()
+        if self.waiting and (self.waiting.index in loaded or self.waiting.index in errors):
+            self.waiting = None
+        if first or agents != self.agents:
+            self.set_agents(agents, rebuild=first)
         return changed
 
-    def compute_rows(self, reset: bool = False) -> None:
+    def set_agents(self, agents: List[Agent], rebuild: bool = False) -> None:
+        self.agents = agents
+        self.endpoints_with_rows = {a.endpoint.index for a in agents}
+        self.compute_rows(rebuild=rebuild)
+        if self.mode == "projects":
+            self.refresh_projects()
+
+    def is_live(self, endpoint: Endpoint) -> bool:
+        return endpoint.index in self.loaded and endpoint.index not in self.errors
+
+    def compute_rows(self, reset: bool = False, rebuild: bool = False) -> None:
         view = self.view
         rows = sort_agents(filter_agents(self.agents, view.status, self.query,
                                         self.machine_filter, view.project), view.sort)
-        if reset:
+        if reset or not self.moved:
             self.position = self.scroll = 0
-        if rows == self.rows:
-            return
-        if not reset:
-            selected = self.selected
-            self.position = next((i for i, agent in enumerate(rows) if agent.key == selected),
+        elif rows != self.rows and self.rows:
+            selected = self.rows[self.position]
+            self.position = next((i for i, agent in enumerate(rows)
+                                  if agent.pane_id == selected.pane_id and agent.endpoint.key == selected.endpoint.key),
                                  min(self.position, max(0, len(rows) - 1)))
+        if rows == self.rows and not rebuild:
+            return
         self.rows = rows
         multi = len(self.endpoints) > 1
         self.lines = display_lines(rows, multi)
@@ -983,9 +1356,11 @@ class Picker:
         return filters
 
     def move(self, delta: int) -> None:
+        self.moved = True
         self.position = max(0, min(len(self.rows) - 1, self.position + delta))
 
     def jump(self, last: bool) -> None:
+        self.moved = True
         self.position = max(0, len(self.rows) - 1) if last else 0
 
     def filters(self) -> tuple:
@@ -993,7 +1368,7 @@ class Picker:
 
     def presentation(self) -> tuple:
         return (self.mode, self.filters(), self.searching, self.view.sort, self.position,
-                self.project_cursor, self.message, self.focusing)
+                self.project_cursor, self.message, self.waiting, self.focusing)
 
     def set_filter(self, status: Optional[str]) -> None:
         self.view.status = status
@@ -1002,7 +1377,8 @@ class Picker:
     def cycle_machine(self) -> None:
         if self.endpoints:
             keys = [None] + [endpoint.key for endpoint in self.endpoints]
-            self.view.machine = self.machine_filter = keys[(keys.index(self.machine_filter) + 1) % len(keys)]
+            index = keys.index(self.machine_filter) if self.machine_filter in keys else 0
+            self.view.machine = self.machine_filter = keys[(index + 1) % len(keys)]
 
     def clear_filters(self) -> None:
         self.view.status = self.view.machine = self.view.project = self.machine_filter = None
@@ -1030,6 +1406,7 @@ class Picker:
         if self.focusing is not None:
             return "close" if key == "\x1b" else None
         self.message = ""
+        self.waiting = None
         filters, sort = self.filters(), self.view.sort
         result = self.handle_key(key)
         reset = filters != self.filters()
@@ -1048,10 +1425,14 @@ class Picker:
             self.move(8)
         elif key == curses.KEY_PPAGE:
             self.move(-8)
-        elif key in ENTER_KEYS:
+        elif key in ENTER_KEYS and self.rows:
             collector = self.collector
-            if self.rows and collector is not None:
-                agent = self.focusing = self.rows[self.position]
+            agent = self.rows[self.position]
+            if not self.is_live(agent.endpoint):
+                if agent.endpoint.index not in self.errors:
+                    self.waiting = agent.endpoint
+            elif collector is not None:
+                self.focusing = agent
 
                 def focus() -> None:
                     self._focus_result.append(collector.focus(agent))
@@ -1145,10 +1526,25 @@ class Picker:
         return None
 
 
+COLOR_SPECS = (
+    ("blocked", curses.COLOR_RED, 31),
+    ("done", curses.COLOR_CYAN, 36),
+    ("working", curses.COLOR_YELLOW, 33),
+    ("accent", curses.COLOR_BLUE, 34),
+    ("recap", curses.COLOR_MAGENTA, 35),
+    ("error", curses.COLOR_RED, 31),
+    ("remote", curses.COLOR_GREEN, 32),
+)
+BASE_COLORS = {"blocked": curses.A_BOLD, "done": 0, "working": 0, "idle": curses.A_DIM,
+               "dim": curses.A_DIM, "accent": curses.A_BOLD, "recap": 0, "error": curses.A_BOLD,
+               "remote": curses.A_BOLD}
+FRAME_COLORS = {**BASE_COLORS, **{name: BASE_COLORS[name] | sgr for name, _, sgr in COLOR_SPECS}}
+
+
 def init_colors() -> Dict[str, int]:
-    colors = {"blocked": 0, "done": 0, "working": 0, "idle": curses.A_DIM, "dim": curses.A_DIM,
-              "accent": curses.A_BOLD, "recap": 0, "error": curses.A_BOLD, "remote": curses.A_BOLD}
+    colors = BASE_COLORS.copy()
     if not curses.has_colors():
+        colors["blocked"] = 0
         return colors
     curses.start_color()
     try:
@@ -1156,15 +1552,9 @@ def init_colors() -> Dict[str, int]:
         background = -1
     except curses.error:
         background = curses.COLOR_BLACK
-    for number, (name, color) in enumerate((
-        ("blocked", curses.COLOR_RED), ("done", curses.COLOR_CYAN),
-        ("working", curses.COLOR_YELLOW), ("accent", curses.COLOR_BLUE),
-        ("recap", curses.COLOR_MAGENTA), ("error", curses.COLOR_RED),
-        ("remote", curses.COLOR_GREEN),
-    ), start=1):
+    for number, (name, color, _) in enumerate(COLOR_SPECS, start=1):
         curses.init_pair(number, color, background)
-        bold = name in ("blocked", "accent", "error", "remote")
-        colors[name] = curses.color_pair(number) | (curses.A_BOLD if bold else 0)
+        colors[name] |= curses.color_pair(number)
     return colors
 
 
@@ -1247,15 +1637,19 @@ def draw_agents(window, picker: Picker, colors: Dict[str, int], height: int, wid
             put(window, y, 0, fit(label + "─" * max(0, width - text_width(label)), width),
                 colors["remote"] if endpoint.remote else colors["dim"])
             continue
+        live = picker.is_live(endpoint)
         base = curses.A_REVERSE if i == position else 0
+        mask = -1 if live else ~curses.A_BOLD
+        if not live:
+            base |= curses.A_DIM
         x = min(3, width)
         put(window, y, 0, fit(" " + STATUS_ICONS.get(agent.status, "?") + " ", x),
-            base | colors.get(agent.status, 0))
+            base | (colors.get(agent.status, 0) & mask))
         if machine_width and x < width:
-            x = put_column(window, y, x, width, machine_cell(agent), machine_width,
-                           base | (colors["remote"] if endpoint.remote else colors["dim"]))
+            machine_attr = colors["remote"] if endpoint.remote else colors["dim"]
+            x = put_column(window, y, x, width, machine_cell(agent), machine_width, base | (machine_attr & mask))
         if x < width:
-            x = put_column(window, y, x, width, agent.name, name_width, base | curses.A_BOLD)
+            x = put_column(window, y, x, width, agent.name, name_width, base | (curses.A_BOLD & mask))
         if x < width:
             x = put_column(window, y, x, width, place(agent), place_width, base | colors["dim"])
         if x < width and agent.recap:
@@ -1265,7 +1659,7 @@ def draw_agents(window, picker: Picker, colors: Dict[str, int], height: int, wid
 
     if not picker.rows:
         if picker.version < 0 or any(e.index not in picker.loaded and e.index not in picker.errors
-                                     for e in picker.endpoints):
+                                     and e.index not in picker.endpoints_with_rows for e in picker.endpoints):
             empty = " loading…"
         elif filters or picker.query:
             empty = " no matching agents — x clears filters"
@@ -1324,13 +1718,15 @@ def footer_text(picker: Picker, errors: Dict[int, str], loaded: set) -> str:
         return " Focusing%s…  Esc close" % (" on " + endpoint.label if endpoint.remote else "")
     if picker.message:
         return picker.message
+    if picker.waiting is not None:
+        return " waiting for " + picker.waiting.label
     parts = []
     if picker.machine_error is not None:
         parts.append("saved machines unavailable: " + picker.machine_error)
     for endpoint in picker.endpoints:
         if endpoint.index in errors:
             parts.append("%s: %s" % (endpoint.label, errors[endpoint.index]))
-        elif endpoint.remote and endpoint.index not in loaded:
+        elif endpoint.index not in loaded and (endpoint.remote or endpoint.index in picker.endpoints_with_rows):
             parts.append("%s: loading" % endpoint.label)
     if parts:
         return " " + "  ".join(parts)
@@ -1345,10 +1741,84 @@ def footer_text(picker: Picker, errors: Dict[int, str], loaded: set) -> str:
     return " j/k move  Enter focus  r refresh  Esc close"
 
 
+class Frame:
+    """A draw target for the shell's one-line ANSI preview."""
+
+    def __init__(self, size: Tuple[int, int]):
+        self.size = size
+
+    def getmaxyx(self) -> Tuple[int, int]:
+        return self.size
+
+    def erase(self) -> None:
+        self.parts = ["\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[0m\x1b[2J"]
+        self.attr = 0
+
+    def addstr(self, y: int, x: int, text: str, attr: int) -> None:
+        trimmed = text.rstrip(" ")
+        padding = len(text) - len(trimmed) if attr & curses.A_REVERSE else 0
+        if not trimmed and not padding:
+            return
+        self.parts.append("\x1b[%d;%dH" % (y + 1, x + 1))
+        if attr != self.attr:
+            sgr = ["0"]
+            for flag, code in ((curses.A_BOLD, "1"), (curses.A_DIM, "2"), (curses.A_REVERSE, "7")):
+                if attr & flag:
+                    sgr.append(code)
+            color = attr & 0xff
+            if color:
+                sgr.append(str(color))
+            self.parts.append("\x1b[" + ";".join(sgr) + "m")
+            self.attr = attr
+        self.parts.append(trimmed)
+        if padding:
+            # ECH paints the reversed selection without emitting a row of spaces.
+            self.parts.append("\x1b[%dX" % padding if padding >= 5 else " " * padding)
+
+    def refresh(self) -> None:
+        self.parts.append("\x1b[0m\x1b[?7h\n")
+
+
+def store_frame(collector: Collector, size: Optional[Tuple[int, int]] = None) -> None:
+    directory = run_dir()
+    if directory is None:
+        return
+    if size is None:
+        size, _ = _read_list(directory, size_only=True)
+        if size is None:
+            return
+    state_dir = os.environ.get("HERDR_PLUGIN_STATE_DIR")
+    picker = Picker(None, load_view(state_dir), usage=load_usage(state_dir))
+    picker.set_endpoints(collector.endpoints)
+    picker.message = ""
+    picker.version, agents, _, _ = collector.snapshot()
+    picker.set_agents(agents)
+    frame = Frame(size)
+    draw(frame, picker, FRAME_COLORS)
+    data = "".join(frame.parts).encode("utf-8")
+    try:
+        with open(os.path.join(directory, "frame"), "rb") as handle:
+            if handle.read() == data:
+                return
+    except OSError:
+        pass
+    replace_state(directory, "frame", data)
+
+
+@dataclass
+class Source:
+    collector: Optional[Collector] = None
+    error: Optional[str] = None
+    size: Optional[Tuple[int, int]] = None
+    view: Optional[View] = None
+    focused_project: Optional[str] = None
+
+
 class Wakeup:
     """Self-pipe shared by Python signal handlers and startup workers."""
 
-    def __init__(self):
+    def __init__(self, poll_size: bool = False):
+        self.poll_size = poll_size
         self.reader, self.writer = os.pipe()
         os.set_blocking(self.reader, False)
         os.set_blocking(self.writer, False)
@@ -1389,42 +1859,78 @@ class Wakeup:
         os.close(self.writer)
 
 
-def run(window, current: bool, wakeup: Wakeup, process: Optional["subprocess.Popen"]) -> int:
-    """Wait for input, collector changes or signals without a polling interval."""
-    state_dir = os.environ.get("HERDR_PLUGIN_STATE_DIR") or None
-    view = load_view(state_dir)
+def terminal_size() -> Optional[Tuple[int, int]]:
+    try:
+        cols, lines = os.get_terminal_size(0)
+        return lines, cols
+    except OSError:
+        return None
+
+
+def terminal_lost() -> bool:
+    if terminal_size() is None:
+        return True
+    poller = select.poll()
+    poller.register(0, 0)
+    return bool(poller.poll(0))  # HUP/ERR are reported even with no events requested.
+
+
+def serve(window, current: bool, wakeup: Wakeup, process: Optional["subprocess.Popen"],
+          source: Source) -> int:
+    """Show one popup; the caller retains its collector and releases the terminal."""
+    deadline = time.monotonic() + 0.05
+    endpoint_result = wakeup.background(load_endpoints, process)
+    project_result = wakeup.background(current_project) if current else None
+    state_dir = os.environ.get("HERDR_PLUGIN_STATE_DIR")
+    source.view = view = load_view(state_dir)
+    source.size = None
+    source.focused_project = None
     if current:
         view.machine = view.project = None
     picker = Picker(None, view, usage=load_usage(state_dir))
-    collector = None
+    collector = source.collector
+    cached = load_list() if collector is None else {}
+    watchers = [0, wakeup.reader]
     try:
-        deadline = time.monotonic() + 0.05
-        endpoint_result = wakeup.background(load_endpoints, process)
-        project_result = wakeup.background(current_project) if current else None
+        actual_size = terminal_size()
+        if actual_size is None:
+            return 0
+        if all(actual_size) and actual_size != window.getmaxyx():
+            curses.resizeterm(*actual_size)
         curses.curs_set(0)
         window.keypad(True)
         window.timeout(0)
+        window.clearok(True)
         colors = init_colors()
-        stdin = sys.stdin.fileno()
-        watchers = [stdin, wakeup.reader]
+        if collector is not None:
+            collector.resume()
+            picker.attach(collector, source.error)
+            watchers.append(collector.fileno())
+        elif cached:
+            endpoints = sorted((items[0].endpoint for items in cached.values()), key=lambda e: e.index)
+            picker.set_endpoints(endpoints, provisional=True)
+            if not current:
+                picker.version = 0
+                picker.set_agents([a for group in cached.values() for a in group])
         ready = []
         last_size = None
+        size_check = time.monotonic() + 0.2
         dirty = True
         while not wakeup.stopping:
             if wakeup.reader in ready:
                 wakeup.drain()
-            if wakeup.resized:
+            now = time.monotonic()
+            if wakeup.resized or (wakeup.poll_size and now >= size_check):
                 wakeup.resized = False
-                try:
-                    cols, lines = os.get_terminal_size(stdin)
-                except OSError:
-                    pass  # the pty can disappear before SIGHUP arrives
-                else:
-                    if lines and cols and (lines, cols) != window.getmaxyx():
-                        curses.resizeterm(lines, cols)
+                size_check = now + 0.2
+                actual_size = terminal_size()
+                if actual_size is None:
+                    break
+                if all(actual_size) and actual_size != window.getmaxyx():
+                    curses.resizeterm(*actual_size)
+            source.size = window.getmaxyx()
 
-            # Process curses-buffered input too, even if select did not report stdin.
-            # Do this before adopting a new frame so Enter targets what was shown.
+            # Read pending keys before adopting updates so Enter uses the displayed row.
             typed = False
             while not wakeup.stopping:
                 try:
@@ -1433,7 +1939,9 @@ def run(window, current: bool, wakeup: Wakeup, process: Optional["subprocess.Pop
                     break
                 typed = True
                 if key == curses.KEY_RESIZE:
-                    continue  # window size is compared below
+                    continue
+                if collector is not None:
+                    collector.touch()
                 if key in ENTER_KEYS and (last_size is None or window.getmaxyx()[0] <= 3):
                     continue  # neither agent nor project rows fit
                 before = picker.presentation()
@@ -1443,57 +1951,106 @@ def run(window, current: bool, wakeup: Wakeup, process: Optional["subprocess.Pop
                     draw(window, picker, colors)
                     last_size = window.getmaxyx()
                     dirty = False
-            if wakeup.stopping:
+            if wakeup.stopping or (0 in ready and not typed and terminal_lost()):
                 break
-            if stdin in ready and not typed:
-                try:
-                    os.get_terminal_size(stdin)
-                except OSError:
-                    break  # the terminal is gone; its end of file would keep select awake
 
             project_ready = bool(project_result)
             if project_ready:
                 picker.view.project = project_result[0]
                 if picker.view.project is None:
                     picker.message = " current project unavailable"
+                if collector is None and cached:
+                    picker.version = 0
+                    picker.set_agents([a for group in cached.values() for a in group])
+                else:
+                    picker.compute_rows(reset=True)
                 project_result = None
                 dirty = True
-            attached = collector is None and bool(endpoint_result)
-            if attached:
-                endpoints, error = endpoint_result[0]
-                collector = Collector(endpoints)
-                picker.attach(collector, error)
-                watchers.append(collector.fileno())
-                collector.start()
-                dirty = True
-            if collector is not None and (attached or project_ready or watchers[-1] in ready):
+
+            attached = False
+            if (endpoint_result and picker.focusing is None
+                    and (last_size is not None or not (cached or collector is not None))):
+                endpoints, error = endpoint_result.pop()
+                if collector is None or (error is None and list(collector.endpoints) != endpoints):
+                    previous = collector
+                    seeds = cached if previous is None else by_machine(previous.snapshot()[1])
+                    collector = Collector(endpoints)
+                    collector.seed(seeds)
+                    source.collector = collector
+                    if previous is not None:
+                        watchers.pop()
+                        previous.close()
+                    watchers.append(collector.fileno())
+                    collector.start()
+                    cached = {}
+                    attached = True
+                if attached or error != source.error:
+                    source.error = error
+                    picker.attach(collector, error)
+                    attached = dirty = True
+            if collector is not None and (attached or project_ready or watchers[-1] in ready or last_size is None):
                 collector.drain()
                 if project_result is None:
                     dirty = picker.update() or dirty
                 focused, finished = picker.finish_focus()
                 if focused is not None:
-                    record_usage(state_dir, focused.project)
+                    source.focused_project = focused.project
                     return 0
                 dirty = dirty or finished
 
-            size = window.getmaxyx()
+            size = source.size = window.getmaxyx()
             if last_size is not None:
-                if dirty or size != last_size:
-                    draw(window, picker, colors)
-                    last_size = size
-                    dirty = False
-            elif picker.loaded or picker.errors or time.monotonic() >= deadline:
+                paint = dirty or size != last_size
+            else:
+                paint = bool(picker.agents or picker.loaded or picker.errors or time.monotonic() >= deadline)
+            if paint:
                 draw(window, picker, colors)
                 last_size = size
                 dirty = False
-            timeout = max(0, deadline - time.monotonic()) if last_size is None else None
+            next_tick = deadline if last_size is None else None
+            if wakeup.poll_size:
+                next_tick = size_check if next_tick is None else min(next_tick, size_check)
+            timeout = None if next_tick is None else max(0, next_tick - time.monotonic())
+            if last_size is not None and endpoint_result and picker.focusing is None:
+                timeout = 0
             ready, _, _ = select.select(watchers, [], [], timeout)
+    except curses.error:
+        if not wakeup.stopping and not terminal_lost():
+            raise
     finally:
         if collector is not None:
-            collector.close()
-        if not current:
-            save_view(state_dir, view)
+            collector.pause()
+        try:
+            curses.flushinp()
+        except curses.error:
+            pass  # a closed pty can no longer be flushed
     return 0
+
+
+def finish(source: Source, size: Optional[Tuple[int, int]], current: bool) -> None:
+    """Save popup state after curses has released the terminal."""
+    state_dir = os.environ.get("HERDR_PLUGIN_STATE_DIR")
+    if source.focused_project is not None:
+        record_usage(state_dir, source.focused_project)
+        source.focused_project = None
+    if not current and source.view is not None:
+        save_view(state_dir, source.view)
+    if source.collector is not None:
+        save_list(source.collector, None if current else size)
+        if not current:
+            store_frame(source.collector, size)
+
+
+def run(current: bool, wakeup: Wakeup, process: Optional["subprocess.Popen"]) -> int:
+    source = Source()
+    try:
+        return curses.wrapper(serve, current, wakeup, process, source)
+    finally:
+        try:
+            finish(source, source.size, current)
+        finally:
+            if source.collector is not None:
+                source.collector.close()
 
 
 def main(argv: Sequence[str]) -> int:
@@ -1511,9 +2068,9 @@ def main(argv: Sequence[str]) -> int:
         process = start_machine_list()
         import locale
         locale.setlocale(locale.LC_ALL, "")
-        return curses.wrapper(run, len(args) == 3, wakeup, process)
+        return run(len(args) == 3, wakeup, process)
     except curses.error:
-        if not wakeup.stopping:
+        if not wakeup.stopping and not terminal_lost():
             raise
         return 0
     finally:

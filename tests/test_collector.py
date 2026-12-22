@@ -51,11 +51,19 @@ class Handler(socketserver.StreamRequestHandler):
             server.subscriptions.put((request["params"]["subscriptions"], self.request))
             self.rfile.read()
             return
+        gate = server.snapshot_gate
+        if method == "session.snapshot":
+            server.snapshots += 1
         server.calls.put(request)
         if method == "session.snapshot":
-            if server.snapshot_gate is not None:
-                server.snapshot_gate.wait(WAIT)
+            if gate is not None:
+                gate.wait(WAIT * 2)
             response["result"] = {"snapshot": server.data}
+        elif method == "agent.list":
+            if server.list_error is None:
+                response["result"] = {"type": "agent_list", "agents": server.data["agents"]}
+            else:
+                response["error"] = {"message": server.list_error}
         elif server.focus_error is not None:
             response["error"] = {"message": server.focus_error}
         else:
@@ -65,7 +73,7 @@ class Handler(socketserver.StreamRequestHandler):
     def reply(self, response):
         try:
             self.wfile.write(json.dumps(response).encode() + b"\n")
-        except BrokenPipeError:
+        except (BrokenPipeError, ConnectionResetError):
             pass
 
 
@@ -78,6 +86,8 @@ class FakeServer(socketserver.ThreadingUnixStreamServer):
         self.data = snapshot()
         self.focus_error = None
         self.snapshot_gate = None
+        self.snapshots = 0
+        self.list_error = None
         self.subscription_error = False
         super().__init__(path, Handler)
 
@@ -86,16 +96,12 @@ class ObservedCollector(ap.Collector):
     def __init__(self, endpoints):
         super().__init__(endpoints)
         self.published = queue.Queue()
-        self.fetched = queue.Queue()
 
-    def _fetch(self, endpoint):
-        payload = super()._fetch(endpoint)
-        self.fetched.put((endpoint.index, payload[1]))
-        return payload
-
-    def _publish(self, index, agents, error):
-        super()._publish(index, agents, error)
-        self.published.put((index, self.snapshot()[0], error))
+    def _publish(self, index, agents, error, generation, *, initial=False):
+        accepted = super()._publish(index, agents, error, generation, initial=initial)
+        if accepted:
+            self.published.put((index, self.snapshot()[0], error))
+        return accepted
 
 
 CLI = """
@@ -126,6 +132,7 @@ SSH = """
 import os, shlex, sys
 expected = ['-T', '-oBatchMode=yes', '-oConnectTimeout=10', '-oStrictHostKeyChecking=yes',
             '-oClearAllForwardings=yes', '-oForwardAgent=no', '-oForwardX11=no',
+            '-oServerAliveInterval=15', '-oServerAliveCountMax=2',
             '--', 'saved-host', 'python3', '-c']
 assert sys.argv[1:-1] == expected
 if 'FAKE_SSH_FAIL' in os.environ:
@@ -171,7 +178,8 @@ class CollectorTest(unittest.TestCase):
         self.addCleanup(env.stop)
         timings = patch.multiple(ap, LOCAL_REFRESH_SECONDS=60, RELAY_REFRESH_SECONDS=60,
                                  REMOTE_REFRESH_SECONDS=61, FAILED_REFRESH_SECONDS=62,
-                                 LOCAL_MIN_REFRESH_SECONDS=0)
+                                 LOCAL_MIN_REFRESH_SECONDS=0, LOCAL_FAST_WINDOW_SECONDS=0,
+                                 LATE_REPLY_SECONDS=60)
         timings.start()
         self.addCleanup(timings.stop)
 
@@ -243,6 +251,20 @@ class CollectorTest(unittest.TestCase):
             self.assertTrue(server.subscriptions.empty())
             collector.close()
 
+    def test_late_request_is_sent_again_instead_of_waiting_for_herdr(self):
+        server = self.server()
+        gate = server.snapshot_gate = threading.Event()
+        self.addCleanup(gate.set)
+        os.environ["HERDR_SOCKET_PATH"] = server.server_address
+        with patch.object(ap, "LATE_REPLY_SECONDS", 0.2):
+            collector = self.collector(LOCAL)
+            collector.start()
+            server.calls.get(timeout=WAIT)
+            server.snapshot_gate = None
+            self.assertTrue(select.select([collector], [], [], WAIT)[0])
+            self.assertEqual(collector.snapshot()[3], {0})
+            collector.close()
+
     def test_initial_empty_snapshot_counts_as_loaded(self):
         server = self.server()
         server.data = {"agents": []}
@@ -272,20 +294,20 @@ class CollectorTest(unittest.TestCase):
         remote.snapshot_gate.set()
         for server in (local, remote):
             self.assertEqual(self.take(server.calls)["method"], "session.snapshot")
-        self.assertEqual(sorted(self.take(collector.published)[0] for _ in range(3)), [0, 0, 1])
+        self.assertEqual(sorted(self.take(collector.published)[0] for _ in range(4)), [0, 0, 1, 1])
         self.assertEqual(collector.snapshot()[0], 2)
         # A new fetch on each endpoint proves the previous cycle has finished.
         collector.refresh()
         for server in (local, remote):
             self.assertEqual(self.take(server.calls)["method"], "session.snapshot")
-        self.assertEqual(self.take(collector.published), (0, 2, None))
+        self.assertEqual({self.take(collector.published), self.take(collector.published)},
+                         {(0, 2, None), (1, 2, None)})
         self.assertEqual(collector.snapshot()[0], 2)
 
     def test_socket_and_ssh_failure_fall_back_to_cli(self):
         os.environ["FAKE_SSH_FAIL"] = "1"
         collector = self.collector(LOCAL, REMOTE)
         collector.start()
-        self.assertEqual({self.take(collector.fetched), self.take(collector.fetched)}, {(0, 60), (1, 61)})
         self.take(collector.published)
         self.take(collector.published)
         self.assertEqual({agent.name for agent in collector.snapshot()[1]}, {"cli-local", "cli-remote"})
@@ -309,7 +331,9 @@ class CollectorTest(unittest.TestCase):
             collector.start()
             self.assertEqual(self.take(collector.published), (1, 1, None))
             log = Path(os.environ["SSH_LOG"])
-            os.kill(int(log.read_text()), signal.SIGKILL)
+            process = collector.relays[1].process
+            os.kill(process.pid, signal.SIGKILL)
+            process.wait(timeout=WAIT)
             collector.refresh()
             self.assertEqual(self.take(collector.published), (1, 2, None))
             self.assertEqual(collector.snapshot()[1][0].name, "cli-remote")
@@ -367,6 +391,383 @@ class CollectorTest(unittest.TestCase):
         self.assertEqual(self.take(collector.published), (1, 2, None))
         self.assertEqual(collector.snapshot()[1][0].status, "working")
         thread.join(WAIT)
+
+    def test_fast_list_publishes_status_without_a_snapshot_or_unchanged_rebuilds(self):
+        server = self.server()
+        os.environ["HERDR_SOCKET_PATH"] = server.server_address
+        with patch.object(ap, "LOCAL_FAST_WINDOW_SECONDS", WAIT * 2):
+            collector = self.collector(LOCAL)
+            collector.start()
+            self.assertEqual(self.take(server.calls)["method"], "session.snapshot")
+            self.assertEqual(self.take(server.calls)["method"], "agent.list")
+            self.assertEqual(self.take(collector.published), (0, 1, None))
+            self.assertEqual(self.take(collector.published), (0, 1, None))
+            collector.drain()
+
+            with patch.object(ap, "agents_from_snapshot", wraps=ap.agents_from_snapshot) as parse:
+                for _ in range(3):
+                    self.assertEqual(self.take(server.calls)["method"], "agent.list")
+                parse.assert_not_called()
+                self.assertEqual(collector.snapshot()[0], 1)
+                self.assertFalse(select.select([collector], [], [], 0)[0])
+
+                server.data = snapshot(status="blocked")
+                self.assertEqual(self.take(collector.published), (0, 2, None))
+                self.assertEqual(collector.snapshot()[1][0].status, "blocked")
+                self.assertTrue(select.select([collector], [], [], WAIT)[0])
+                self.assertEqual(server.snapshots, 1)
+            collector.close()
+
+    def test_fast_polling_expires_and_touch_starts_it_again(self):
+        server = self.server()
+        os.environ["HERDR_SOCKET_PATH"] = server.server_address
+        with patch.multiple(ap, LOCAL_FAST_WINDOW_SECONDS=0.15, LOCAL_FAST_REFRESH_SECONDS=0.015):
+            collector = self.collector(LOCAL)
+            collector.start()
+            self.assertEqual(self.take(server.calls)["method"], "session.snapshot")
+            self.assertEqual([self.take(server.calls)["method"] for _ in range(2)], ["agent.list", "agent.list"])
+            deadline = time.monotonic() + WAIT
+            while True:
+                try:
+                    self.assertEqual(server.calls.get(timeout=0.2)["method"], "agent.list")
+                except queue.Empty:
+                    break
+                self.assertLess(time.monotonic(), deadline)
+            collector.touch()
+            self.assertEqual(self.take(server.calls)["method"], "agent.list")
+            collector.close()
+
+    def test_fast_list_error_falls_back_for_the_rest_of_the_window(self):
+        server = self.server()
+        os.environ["HERDR_SOCKET_PATH"] = server.server_address
+        server.list_error = "method unavailable"
+        with patch.object(ap, "LOCAL_FAST_WINDOW_SECONDS", WAIT * 2):
+            collector = self.collector(LOCAL)
+            collector.start()
+            self.assertEqual([self.take(server.calls)["method"] for _ in range(3)],
+                             ["session.snapshot", "agent.list", "session.snapshot"])
+            server.list_error = None
+            collector.refresh()
+            self.assertEqual(self.take(server.calls)["method"], "session.snapshot")
+            with self.assertRaises(queue.Empty):
+                server.calls.get(timeout=0.05)
+            collector.pause()
+            collector.resume()
+            self.assertEqual(self.take(server.calls)["method"], "agent.list")
+            collector.close()
+
+    def test_unknown_workspace_waits_for_an_immediate_full_snapshot(self):
+        server = self.server()
+        os.environ["HERDR_SOCKET_PATH"] = server.server_address
+        with patch.object(ap, "LOCAL_FAST_WINDOW_SECONDS", WAIT * 2):
+            collector = self.collector(LOCAL)
+            collector.start()
+            self.assertEqual(self.take(server.calls)["method"], "session.snapshot")
+            self.assertEqual(self.take(collector.published), (0, 1, None))
+            self.assertEqual(self.take(collector.published), (0, 1, None))
+            gate = server.snapshot_gate = threading.Event()
+            self.addCleanup(gate.set)
+            new = snapshot("new workspace", pane="w2:p1")
+            new["workspaces"][0]["workspace_id"] = "w2"
+            server.data = new
+            self.assertEqual(self.take(collector.published), (0, 2, None))
+            self.assertEqual(collector.snapshot()[1], [])
+            deadline = time.monotonic() + WAIT
+            while self.take(server.calls)["method"] != "session.snapshot":
+                self.assertLess(time.monotonic(), deadline)
+            gate.set()
+            self.assertEqual(self.take(collector.published), (0, 3, None))
+            self.assertEqual(collector.snapshot()[1][0].workspace, "new workspace")
+            collector.close()
+
+    def test_startup_collects_once_even_when_paused_before_or_during_the_first_fetch(self):
+        for paused_before_workers in (True, False):
+            with self.subTest(paused_before_workers=paused_before_workers), patch.multiple(
+                ap, LOCAL_REFRESH_SECONDS=0.02, RELAY_REFRESH_SECONDS=0.02
+            ):
+                local = self.server(f"startup-{paused_before_workers}-local.sock")
+                remote = self.server(f"startup-{paused_before_workers}-remote.sock")
+                os.environ["HERDR_SOCKET_PATH"] = local.server_address
+                os.environ["FAKE_REMOTE_SOCKET"] = remote.server_address
+                local.data = snapshot("live-local", pane="w1:p3")
+                remote.data = snapshot("live-remote")
+                collector = self.collector(LOCAL, REMOTE)
+                collector.seed({
+                    endpoint.key: ap.agents_from_snapshot(snapshot("old"), endpoint)
+                    for endpoint in (LOCAL, REMOTE)
+                })
+
+                release = threading.Event()
+                self.addCleanup(release.set)
+                if paused_before_workers:
+                    start_thread = collector._start_thread
+
+                    def delay_worker(target, args):
+                        def run():
+                            if release.wait(WAIT):
+                                target(*args)
+                        return start_thread(run, ())
+
+                    with patch.object(collector, "_start_thread", side_effect=delay_worker):
+                        collector.start()
+                        collector.pause()
+                    release.set()
+                else:
+                    local.snapshot_gate = remote.snapshot_gate = release
+                    collector.start()
+                    for server in (local, remote):
+                        self.assertEqual(self.take(server.calls)["method"], "session.snapshot")
+                    collector.pause()
+                    release.set()
+
+                if paused_before_workers:
+                    for server in (local, remote):
+                        self.assertEqual(self.take(server.calls)["method"], "session.snapshot")
+                self.assertEqual({self.take(collector.published)[0] for _ in range(2)}, {0, 1})
+                self.assertEqual({agent.name for agent in collector.snapshot()[1]}, {"live-local", "live-remote"})
+                self.assertEqual(collector.snapshot()[3], {0, 1})
+                events, _ = self.take(local.subscriptions)
+                self.assertIn({"type": "pane.agent_status_changed", "pane_id": "w1:p3"}, events)
+                process = collector.relays[1].process
+                self.assertIsNotNone(process)
+                self.assertIsNone(process.poll())
+                for server in (local, remote):
+                    with self.assertRaises(queue.Empty):
+                        server.calls.get(timeout=0.05)
+                collector.close()
+
+    def test_startup_snapshot_cannot_confirm_a_new_period_after_resume(self):
+        server = self.server()
+        os.environ["HERDR_SOCKET_PATH"] = server.server_address
+        collector = self.collector(LOCAL)
+        seeded = ap.agents_from_snapshot(snapshot("old"), LOCAL)
+        collector.seed({LOCAL.key: seeded})
+
+        stale = server.snapshot_gate = threading.Event()
+        self.addCleanup(stale.set)
+        collector.start()
+        self.assertEqual(self.take(server.calls)["method"], "session.snapshot")
+        fresh = server.snapshot_gate = threading.Event()
+        self.addCleanup(fresh.set)
+        collector.pause()
+        collector.resume()
+        stale.set()
+
+        self.assertEqual(self.take(server.calls)["method"], "session.snapshot")
+        self.assertEqual(collector.snapshot(), (0, seeded, {}, set()))
+        fresh.set()
+        self.assertEqual(self.take(collector.published), (0, 1, None))
+        self.assertEqual(collector.snapshot()[3], {0})
+
+    def test_pause_stops_polling_but_local_events_still_refresh(self):
+        server = self.server()
+        os.environ["HERDR_SOCKET_PATH"] = server.server_address
+        with patch.multiple(ap, LOCAL_REFRESH_SECONDS=0.2, LOCAL_PAUSED_REFRESH_SECONDS=0.05):
+            collector = self.collector(LOCAL)
+            collector.start()
+            self.take(collector.published)
+            self.assertEqual(self.take(server.calls)["method"], "session.snapshot")
+            _, subscription = self.take(server.subscriptions)
+            collector.pause()
+            collector.touch()
+            collector.refresh()
+            with self.assertRaises(queue.Empty):
+                server.calls.get(timeout=0.25)
+
+            server.data = snapshot(status="done")
+            subscription.sendall(b'{"result":{"event":{"type":"pane.agent_status_changed"}}}\n')
+            self.assertEqual(self.take(server.calls)["method"], "session.snapshot")
+            self.assertEqual(self.take(collector.published), (0, 2, None))
+            self.assertEqual(collector.snapshot()[1][0].status, "done")
+            with self.assertRaises(queue.Empty):
+                server.calls.get(timeout=0.08)
+            collector.close()
+
+    def test_pause_without_subscription_does_not_poll(self):
+        server = self.server()
+        os.environ["HERDR_SOCKET_PATH"] = server.server_address
+        server.subscription_error = True
+        with patch.object(ap, "LOCAL_REFRESH_SECONDS", 0.2):
+            collector = self.collector(LOCAL)
+            collector.start()
+            self.assertEqual(self.take(server.calls)["method"], "session.snapshot")
+            self.assertIsNone(self.take(server.subscriptions))
+            collector.pause()
+            with self.assertRaises(queue.Empty):
+                server.calls.get(timeout=0.25)
+            collector.close()
+
+    def test_resume_keeps_agents_and_unchanged_relay_confirms_them(self):
+        server = self.server()
+        os.environ["FAKE_REMOTE_SOCKET"] = server.server_address
+        with patch.object(ap, "RELAY_REFRESH_SECONDS", 0.2):
+            collector = self.collector(REMOTE)
+            collector.start()
+            self.assertEqual(self.take(server.calls)["method"], "session.snapshot")
+            self.assertEqual(self.take(collector.published), (1, 1, None))
+            process = collector.relays[1].process
+            saved = collector.snapshot()[1]
+            collector.pause()
+            collector.pause()
+            with self.assertRaises(queue.Empty):
+                server.calls.get(timeout=0.25)
+
+            gate = server.snapshot_gate = threading.Event()
+            self.addCleanup(gate.set)
+            with patch.object(ap, "agents_from_snapshot", wraps=ap.agents_from_snapshot) as parse:
+                collector.resume()
+                collector.resume()
+                self.assertEqual(collector.snapshot(), (2, saved, {}, set()))
+                self.assertEqual(self.take(server.calls)["method"], "session.snapshot")
+                gate.set()
+                self.assertEqual(self.take(collector.published), (1, 3, None))
+                self.assertEqual(collector.snapshot(), (3, saved, {}, {1}))
+                parse.assert_not_called()
+            self.assertIs(collector.relays[1].process, process)
+            collector.close()
+
+    def test_stale_relay_response_neither_replaces_nor_confirms_resumed_agents(self):
+        server = self.server()
+        os.environ["FAKE_REMOTE_SOCKET"] = server.server_address
+        collector = self.collector(REMOTE)
+        collector.start()
+        self.take(server.calls)
+        self.take(collector.published)
+        saved = collector.snapshot()[1]
+
+        stale = server.snapshot_gate = threading.Event()
+        self.addCleanup(stale.set)
+        collector.refresh()
+        self.take(server.calls)
+        server.data = snapshot(status="working")
+        fresh = server.snapshot_gate = threading.Event()
+        self.addCleanup(fresh.set)
+        collector.pause()
+        collector.resume()
+        stale.set()
+
+        self.assertEqual(self.take(server.calls)["method"], "session.snapshot")
+        self.assertEqual(collector.snapshot(), (2, saved, {}, set()))
+        fresh.set()
+        self.assertEqual(self.take(collector.published), (1, 3, None))
+        self.assertEqual(collector.snapshot()[1][0].status, "working")
+        self.assertEqual(collector.snapshot()[3], {1})
+
+    def test_resume_confirms_local_agents_while_the_relay_is_blocked(self):
+        local = self.server("local.sock")
+        remote = self.server("remote.sock")
+        os.environ["HERDR_SOCKET_PATH"] = local.server_address
+        os.environ["FAKE_REMOTE_SOCKET"] = remote.server_address
+        collector = self.collector(LOCAL, REMOTE)
+        collector.start()
+        for server in (local, remote):
+            self.take(server.calls)
+            self.take(collector.published)
+        collector.pause()
+        gate = remote.snapshot_gate = threading.Event()
+        self.addCleanup(gate.set)
+        collector.resume()
+        self.assertEqual(self.take(remote.calls)["method"], "session.snapshot")
+        self.assertEqual(self.take(collector.published), (0, 4, None))
+        self.assertEqual(collector.snapshot()[3], {0})
+        gate.set()
+        self.assertEqual(self.take(collector.published), (1, 5, None))
+        self.assertEqual(collector.snapshot()[3], {0, 1})
+
+    def test_resume_replaces_dead_relay_without_waiting_for_retry(self):
+        server = self.server()
+        os.environ["FAKE_REMOTE_SOCKET"] = server.server_address
+        collector = self.collector(REMOTE)
+        collector.start()
+        self.take(collector.published)
+        process = collector.relays[1].process
+        collector.pause()
+        os.kill(process.pid, signal.SIGKILL)
+        process.wait(timeout=WAIT)
+        collector.resume()
+        self.assertEqual(self.take(collector.published), (1, 3, None))
+        self.assertEqual(collector.snapshot()[1][0].name, "agent")
+        self.assertIsNot(collector.relays[1].process, process)
+
+    def test_relay_closes_after_paused_idle_limit_then_reconnects(self):
+        server = self.server()
+        os.environ["FAKE_REMOTE_SOCKET"] = server.server_address
+        with patch.object(ap, "RELAY_IDLE_SECONDS", 0.01):
+            collector = self.collector(REMOTE)
+            collector.start()
+            self.take(collector.published)
+            process = collector.relays[1].process
+            collector.pause()
+            process.wait(timeout=WAIT)
+            collector.resume()
+            self.assertEqual(self.take(collector.published), (1, 3, None))
+            self.assertIsNot(collector.relays[1].process, process)
+            collector.close()
+
+    def test_seed_rebinds_rows_without_confirming_them(self):
+        endpoint = replace(REMOTE, index=3, label="renamed")
+        collector = self.collector(LOCAL, endpoint)
+        local = ap.agents_from_snapshot(snapshot(), LOCAL)
+        old = ap.agents_from_snapshot(snapshot("old remote"), REMOTE)
+        collector.seed({"local": local, REMOTE.key: old, "other-machine": old})
+        _, agents, errors, loaded = collector.snapshot()
+        self.assertEqual(agents, local + [replace(old[0], endpoint=endpoint)])
+        self.assertIs(agents[-1].endpoint, endpoint)
+        self.assertIn("renamed", agents[-1].haystack())
+        self.assertEqual((errors, loaded), ({}, set()))
+
+    def test_seed_cannot_be_confirmed_by_an_unrelated_relay_snapshot(self):
+        server = self.server()
+        os.environ["FAKE_REMOTE_SOCKET"] = server.server_address
+        collector = self.collector(REMOTE)
+        relay = collector.relays[1]
+        self.assertIsNotNone(relay.request("session.snapshot", {}, start=True))
+        self.assertTrue(relay.request("session.snapshot", {}, start=True)["unchanged"])
+        collector.seed({REMOTE.key: ap.agents_from_snapshot(snapshot("old remote"), REMOTE)})
+        collector.start()
+        self.assertEqual(self.take(collector.published), (1, 1, None))
+        self.assertEqual(collector.snapshot()[1][0].name, "agent")
+        self.assertEqual(collector.snapshot()[3], {1})
+
+    def test_close_while_paused_cancels_subscription_and_reaps_idle_relay(self):
+        local = self.server("local.sock")
+        remote = self.server("remote.sock")
+        os.environ["HERDR_SOCKET_PATH"] = local.server_address
+        os.environ["FAKE_REMOTE_SOCKET"] = remote.server_address
+        collector = self.collector(LOCAL, REMOTE)
+        collector.start()
+        self.take(local.subscriptions)
+        self.take(collector.published)
+        self.take(collector.published)
+        process = collector.relays[1].process
+        collector.pause()
+        collector.close()
+        self.assertEqual((collector.threads, collector.sockets, collector.processes), (set(), set(), set()))
+        self.assertIsNotNone(process.returncode)
+        self.assertEqual(collector.fileno(), -1)
+
+    def test_close_interrupts_an_inflight_resume_on_both_endpoints(self):
+        local = self.server("local.sock")
+        remote = self.server("remote.sock")
+        os.environ["HERDR_SOCKET_PATH"] = local.server_address
+        os.environ["FAKE_REMOTE_SOCKET"] = remote.server_address
+        collector = self.collector(LOCAL, REMOTE)
+        collector.start()
+        for server in (local, remote):
+            self.take(server.calls)
+            server.snapshot_gate = threading.Event()
+            self.addCleanup(server.snapshot_gate.set)
+        self.take(collector.published)
+        self.take(collector.published)
+        collector.pause()
+        collector.resume()
+        self.take(local.calls)
+        self.take(remote.calls)
+        closer = threading.Thread(target=collector.close, daemon=True)
+        closer.start()
+        closer.join(WAIT)
+        self.assertFalse(closer.is_alive())
+        self.assertEqual((collector.threads, collector.sockets, collector.processes), (set(), set(), set()))
 
     def test_machine_list_reports_errors_and_loads_saved_target(self):
         endpoints, error = ap.load_endpoints(ap.start_machine_list())
