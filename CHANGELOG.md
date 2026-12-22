@@ -4,6 +4,8 @@ All notable changes to this project are documented here.
 
 ## [Unreleased]
 
+## [0.4.2] - 2026-12-23
+
 - Stop opening an agent on another machine inside the popup. Enter focuses it on its machine, closes the picker, and shows a toast naming the machine to select in the sidebar. The view inside the popup sent every key, including `Esc`, to the agent, so only `Ctrl+B` `Q` closed it.
 
 ## [0.4.1] - 2026-12-22
